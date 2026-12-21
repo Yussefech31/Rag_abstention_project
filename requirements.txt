@@ -5,7 +5,8 @@
 
 # Core Machine Learning & Deep Learning
 torch>=2.0.0
-transformers>=4.30.0
+# Pinned to verified version supporting pipeline("question-answering", handle_impossible_answer=True)
+transformers==4.57.1
 sentence-transformers>=2.2.0
 rank-bm25==0.2.2
 scikit-learn>=1.2.0

@@ -20,10 +20,10 @@ import seaborn as sns
 from sklearn.metrics import confusion_matrix
 
 # ── Paths ──────────────────────────────────────────────────────────────────────
-ROOT   = r"c:\Users\WIN 11 25H2\Desktop\nlp\Rag_ab"
-RES    = os.path.join(ROOT, "results")
-SPLITS = os.path.join(ROOT, "data", "splits")
-FIG    = os.path.join(RES,  "figures")
+ROOT     = os.path.dirname(os.path.abspath(__file__))
+RES      = os.path.join(ROOT, "results")
+SPLITS   = os.path.join(ROOT, "data", "splits")
+FIG      = os.path.join(RES,  "figures")
 ACAD_FIG = os.path.join(ROOT, "academic_report", "figures")
 os.makedirs(FIG, exist_ok=True)
 os.makedirs(ACAD_FIG, exist_ok=True)
