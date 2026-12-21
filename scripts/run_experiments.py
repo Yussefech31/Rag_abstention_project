@@ -17,8 +17,14 @@ import sys
 import re
 import json
 import time
+import subprocess
 from pathlib import Path
 from collections import Counter
+
+SCRIPT_DIR = Path(__file__).resolve().parent
+if str(SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPT_DIR))
+from prepare_data import ensure_processed_data
 
 import numpy as np
 import pandas as pd
@@ -126,6 +132,8 @@ def step1_split_dataset():
     print("=" * 70)
 
     clean_path = PROCESSED_DIR / "questions_clean.csv"
+    if not clean_path.exists():
+        ensure_processed_data(raw_dir=DATA_DIR / "raw", processed_dir=PROCESSED_DIR)
     if not clean_path.exists():
         raise FileNotFoundError(f"Missing {clean_path}")
 
@@ -584,9 +592,12 @@ def step5_evaluate_test(data, classifier, clf_threshold, bm25_threshold):
 # ══════════════════════════════════════════════════════════════════════════════
 if __name__ == "__main__":
     t_start = time.time()
+    ensure_processed_data(raw_dir=DATA_DIR / "raw", processed_dir=PROCESSED_DIR)
     splits = step1_split_dataset()
     retrieval_res = step2_bm25_retrieval(splits, top_k=5)
     qa_res = step3_qa_inference(splits, top_k=5)
     data, clf, clf_th, bm25_th = step4_feature_assembly_and_training(splits)
     comp_df, qual_df = step5_evaluate_test(data, clf, clf_th, bm25_th)
+    print("\nGenerating figures...")
+    subprocess.run([sys.executable, str(ROOT / "generate_figures.py")], check=True)
     print(f"\nAll experimental steps completed successfully in {time.time() - t_start:.1f}s.")
