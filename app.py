@@ -328,13 +328,13 @@ if submit_button:
 
         # ── Detailed Tabs ─────────────────────────────────────────────────────
         tab_features, tab_passages, tab_benchmark = st.tabs(
-            ["📊 10 Engineered Features", "📚 Retrieved Passages (Top-k)", "📈 Empirical Test Benchmark"]
+            [f"📊 {len(FEATURES)} Engineered Features", "📚 Retrieved Passages (Top-k)", "📈 Empirical Test Benchmark"]
         )
 
         with tab_features:
-            st.markdown("#### 10-Dimensional Operational Feature Vector")
+            st.markdown(f"#### {len(FEATURES)}-Dimensional Operational Feature Vector")
             st.markdown(
-                "Features are strictly inference-available (derived solely from query, BM25 retrieval, and RoBERTa confidence)."
+                "Features are strictly inference-available (derived solely from query, BM25 retrieval, and RoBERTa logits/confidence)."
             )
 
             feat_dict = result.features
@@ -349,8 +349,9 @@ if submit_button:
                             "Second highest BM25 score" if k == "second_bm25_score" else
                             "Score margin (top - second)" if k == "bm25_score_gap" else
                             "Mean BM25 score across top-k" if k == "mean_topk_bm25" else
-                            "RoBERTa confidence on best selected span" if k == "qa_score" else
-                            "No-answer probability (pipeline value if provided, else 1 - qa_score when answer is empty, or 0.0 when non-empty)" if k == "qa_no_answer_probability" else
+                            "RoBERTa probability of best non-empty span" if k == "qa_score" else
+                            "RoBERTa [CLS] null probability from start/end logits" if k == "qa_no_answer_probability" else
+                            "Logit margin (null_score - best_span_score; negative = answerable)" if k == "null_score_diff" else
                             "Word count of predicted span" if k == "predicted_answer_length" else
                             "Indicator whether predicted span is non-empty" if k == "answer_nonempty" else
                             "Word count of question" if k == "question_length" else

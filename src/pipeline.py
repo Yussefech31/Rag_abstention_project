@@ -5,8 +5,8 @@ End-to-End Inference Pipeline for Selective Prediction & Abstention in RAG.
 Stages:
 1. Lexical Retrieval (BM25Okapi over indexed passage corpus)
 2. Neural Reading (deepset/roberta-base-squad2 extractive span prediction)
-3. 10-Dimensional Feature Extraction (retrieval dynamics + reader uncertainty)
-4. Decision Engine (Classifier gating with threshold tau = 0.42, BM25 threshold, or Always Answer)
+3. 11-Dimensional Feature Extraction (retrieval dynamics + reader logit uncertainty)
+4. Decision Engine (Classifier gating, BM25 threshold, or Always Answer)
 """
 
 import os
@@ -31,7 +31,7 @@ DEFAULT_MODEL_PATH = PROJECT_ROOT / "models" / "answerability_logreg.joblib"
 DEFAULT_TEST_SPLIT = PROJECT_ROOT / "data" / "splits" / "test.csv"
 DEFAULT_PASSAGES_CLEAN = PROJECT_ROOT / "data" / "processed" / "passages_clean.csv"
 
-# ── Feature Specification (strictly aligned with 10 inference-available features) ──
+# ── Feature Specification (strictly aligned with 11 inference-available features) ──
 FEATURES = [
     "top_bm25_score",
     "second_bm25_score",
@@ -39,6 +39,7 @@ FEATURES = [
     "mean_topk_bm25",
     "qa_score",
     "qa_no_answer_probability",
+    "null_score_diff",
     "predicted_answer_length",
     "answer_nonempty",
     "question_length",
@@ -524,7 +525,7 @@ class RAGAbstentionPipeline:
         gold_passage_id: Optional[str] = None,
     ) -> Tuple[pd.DataFrame, Dict[str, float]]:
         """
-        Extract the 10 inference-available features required by the Answerability Classifier.
+        Extract the 11 inference-available features required by the Answerability Classifier.
         (source_passage_retrieved is excluded from the predictive feature set).
         """
         # Retrieval features
@@ -548,6 +549,7 @@ class RAGAbstentionPipeline:
         predicted_answer_length = float(len(pred_ans.split()))
         qa_score = float(qa_pred.get("qa_score", 0.0))
         qa_no_answer_prob = float(qa_pred.get("qa_no_answer_probability", 0.0))
+        null_score_diff = float(qa_pred.get("null_score_diff", 0.0))
         question_token_count = float(len(token_set(q_text)))
         answer_nonempty = 1.0 if len(pred_ans) > 0 else 0.0
 
@@ -558,6 +560,7 @@ class RAGAbstentionPipeline:
             "mean_topk_bm25": mean_topk_bm25,
             "qa_score": qa_score,
             "qa_no_answer_probability": qa_no_answer_prob,
+            "null_score_diff": null_score_diff,
             "predicted_answer_length": predicted_answer_length,
             "answer_nonempty": answer_nonempty,
             "question_length": question_length,

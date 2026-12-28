@@ -3,8 +3,10 @@ tests/test_evaluation.py
 Unit tests for SQuAD normalization, Exact Match, Token F1, and Answerability metrics.
 """
 
+from pathlib import Path
 import unittest
 import numpy as np
+import pandas as pd
 from scripts.run_experiments import (
     normalize_answer,
     exact_match,
@@ -70,6 +72,19 @@ class TestEvaluationMetrics(unittest.TestCase):
         ans = y_true
         fabr = float((~decisions[ans]).mean())
         self.assertAlmostEqual(fabr, 0.25)
+
+    def test_no_article_overlap_between_splits(self):
+        """Train, validation, and test splits must have zero article_title overlap (and dev-only source)."""
+        splits_dir = Path(__file__).resolve().parents[1] / "data" / "splits"
+        req = [splits_dir / f"{s}.csv" for s in ("train", "validation", "test")]
+        if all(p.exists() for p in req):
+            tr = pd.read_csv(req[0], usecols=["article_title"])
+            va = pd.read_csv(req[1], usecols=["article_title"])
+            te = pd.read_csv(req[2], usecols=["article_title"])
+            tr_a, va_a, te_a = set(tr["article_title"]), set(va["article_title"]), set(te["article_title"])
+            self.assertEqual(len(tr_a & va_a), 0)
+            self.assertEqual(len(tr_a & te_a), 0)
+            self.assertEqual(len(va_a & te_a), 0)
 
 
 if __name__ == "__main__":

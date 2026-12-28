@@ -19,8 +19,8 @@ from src.pipeline import (
 class TestFeatureEngineering(unittest.TestCase):
 
     def test_feature_list_exact_count(self):
-        """Verify that exactly 10 inference-available features are defined."""
-        self.assertEqual(len(FEATURES), 10)
+        """Verify that exactly 11 inference-available features are defined."""
+        self.assertEqual(len(FEATURES), 11)
 
     def test_source_passage_retrieved_excluded(self):
         """
@@ -30,7 +30,7 @@ class TestFeatureEngineering(unittest.TestCase):
         self.assertNotIn("source_passage_retrieved", FEATURES)
 
     def test_expected_feature_names(self):
-        """Verify the exact required 10 feature names."""
+        """Verify the exact required 11 feature names."""
         expected = [
             "top_bm25_score",
             "second_bm25_score",
@@ -38,6 +38,7 @@ class TestFeatureEngineering(unittest.TestCase):
             "mean_topk_bm25",
             "qa_score",
             "qa_no_answer_probability",
+            "null_score_diff",
             "predicted_answer_length",
             "answer_nonempty",
             "question_length",
@@ -75,6 +76,7 @@ class TestFeatureEngineering(unittest.TestCase):
             "answer": "quick brown fox",
             "qa_score": 0.88,
             "qa_no_answer_probability": 0.05,
+            "null_score_diff": -4.2,
         }
 
         feat_df, feat_dict = pipe.extract_features(
@@ -89,6 +91,7 @@ class TestFeatureEngineering(unittest.TestCase):
         self.assertAlmostEqual(feat_dict["second_bm25_score"], 10.5)
         self.assertAlmostEqual(feat_dict["bm25_score_gap"], 5.0)
         self.assertAlmostEqual(feat_dict["qa_score"], 0.88)
+        self.assertAlmostEqual(feat_dict["null_score_diff"], -4.2)
         self.assertEqual(feat_dict["answer_nonempty"], 1.0)
         self.assertEqual(feat_dict["predicted_answer_length"], 3.0)
 
