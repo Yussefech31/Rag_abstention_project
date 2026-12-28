@@ -545,13 +545,15 @@ class RAGAbstentionPipeline:
     Complete Retrieval-Augmented QA Pipeline equipped with Selective Prediction.
 
     Supports three decision strategies:
-    - 'classifier': Logistic Regression over 10 features with validation-tuned threshold tau = 0.42
-    - 'bm25_threshold': Threshold heuristic on top BM25 retrieval score (tau = 13.15)
+    - 'classifier': Calibrated answerability classifier over the 14 inference-available
+      feature schema (validation-selected Null-Score Diff logistic calibration on
+      SQuAD 2.0 dev-v2.0, tuned threshold tau = 0.55 for validation FAR <= 0.15)
+    - 'bm25_threshold': Threshold heuristic on top BM25 retrieval score (tau = 9.41)
     - 'always_answer': Baseline without abstention mechanism
     """
 
-    DEFAULT_CLASSIFIER_THRESHOLD = 0.42
-    DEFAULT_BM25_THRESHOLD = 13.15
+    DEFAULT_CLASSIFIER_THRESHOLD = 0.55
+    DEFAULT_BM25_THRESHOLD = 9.41
 
     def __init__(
         self,

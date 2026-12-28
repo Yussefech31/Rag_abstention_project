@@ -1,332 +1,266 @@
 # Knowing When Not to Answer: Abstention & Selective Prediction in Retrieval-Augmented QA
 
-[![Python 3.11](https://img.shields.io/badge/Python-3.11-3776AB.svg?logo=python&logoColor=white)](https://www.python.org/)
+[![Python 3.11+](https://img.shields.io/badge/Python-3.11%2B-3776AB.svg?logo=python&logoColor=white)](https://www.python.org/)
 [![PyTorch](https://img.shields.io/badge/PyTorch-2.0%2B-EE4C2C.svg?logo=pytorch&logoColor=white)](https://pytorch.org/)
-[![HuggingFace Transformers](https://img.shields.io/badge/🤗_Transformers-4.30%2B-FFD21E.svg)](https://huggingface.co/transformers/)
+[![HuggingFace Transformers](https://img.shields.io/badge/Transformers-4.57.1-FFD21E.svg)](https://huggingface.co/transformers/)
 [![Scikit-Learn](https://img.shields.io/badge/Scikit--Learn-1.2%2B-F7931E.svg?logo=scikitlearn&logoColor=white)](https://scikit-learn.org/)
-[![Academic Report](https://img.shields.io/badge/Report-45--Page%20Academic%20PDF-blue.svg)](academic_report/main.pdf)
 
-> **Academic Research Project**  
-> **Institution:** École Nationale des Sciences Appliquées de Tétouan (ENSA Tétouan) — Université Abdelmalek Essaâdi  
-> **Authors:** Youssef Ech-Chahlaoui & Zouhair Fezzaz  
-> **Supervisor:** Prof. Anas Belcaid  
-> **Academic Year:** 2026–2027  
+**Authors:** Youssef Ech-Chahlaoui & Zouhair Fezzaz
 
 ---
 
-## 📋 Table of Contents
+## Table of Contents
 
-- [Overview & Research Motivation](#-overview--research-motivation)
-- [Key Empirical Results](#-key-empirical-results)
-- [System Architecture](#-system-architecture)
-- [Engineered Features](#-engineered-features)
-- [Methodology & Experimental Rigor](#-methodology--experimental-rigor)
-- [Repository Structure](#-repository-structure)
-- [Installation & Setup](#-installation--setup)
-- [Execution & Reproducibility](#-execution--reproducibility)
-- [Compiling the Academic Report](#-compiling-the-academic-report)
-- [Scientific Figures & Artifacts](#-scientific-figures--artifacts)
-- [Citation](#-citation)
-
----
-
-## 🔬 Overview & Research Motivation
-
-Modern Question Answering (QA) systems powered by large language models and neural readers (e.g., RoBERTa) achieve high fluency and performance. However, in **Retrieval-Augmented Generation (RAG)** pipelines, these systems suffer from a critical vulnerability: **overconfident hallucination**. When a retriever fetches irrelevant passages or when a user poses an inherently unanswerable question, standard readers nonetheless fabricate plausibly phrased but factually incorrect answers.
-
-In high-stakes domains (healthcare, law, finance), providing a false answer is far more costly than an honest refusal. This project tackles the selective prediction challenge:
-
-$$\text{Trade-off:} \quad \text{Coverage (answering queries)} \iff \text{Precision (guaranteeing factual veracity)}$$
-
-### Core Research Question
-> *How can a Retrieval-Augmented QA pipeline accurately detect unanswerable questions and abstain from responding, dramatically reducing the False-Answer Rate while retaining high answer quality and coverage on answerable questions?*
-
-We formulate and evaluate three distinct operational strategies on SQuAD 2.0:
-1. **Always Answer (Baseline):** The conventional RAG pipeline without abstention mechanism.
-2. **BM25 Retrieval Thresholding:** Abstention triggered when the top retrieval similarity score falls below a tuned cutoff threshold $\tau_{\text{BM25}} = 13.15$.
-3. **Multi-Feature Answerability Classifier:** A trained classification pipeline combining 10 inference-available retrieval and reader uncertainty signals to predict question answerability before output generation (tuned threshold $\tau = 0.42$).
+- [Overview & Research Motivation](#overview--research-motivation)
+- [Before vs. After Engineering Fixes](#before-vs-after-engineering-fixes)
+- [Key Empirical Results (Held-Out Test Set)](#key-empirical-results-held-out-test-set)
+- [System Architecture](#system-architecture)
+- [Engineered Features (14 Inference-Available Signals)](#engineered-features-14-inference-available-signals)
+- [Methodology & Experimental Rigor](#methodology--experimental-rigor)
+- [Repository Structure](#repository-structure)
+- [Installation & Setup](#installation--setup)
+- [Execution & Reproducibility](#execution--reproducibility)
+- [Scientific Figures](#scientific-figures)
+- [Remaining Limitations](#remaining-limitations)
 
 ---
 
-## 📊 Key Empirical Results
+## Overview & Research Motivation
 
-All models and thresholds were tuned exclusively on the validation set ($\Delta \tau = 0.01$) and evaluated once on the strictly held-out test set ($N = 1{,}200$ questions; 600 answerable, 600 unanswerable):
+Extractive QA models in **Retrieval-Augmented Generation (RAG)** pipelines often fail silently on unanswerable queries or poor retrievals: when a question cannot be answered from retrieved passages, naive pipelines still emit low-value guesses (`FAR = 100%`).
 
-| Strategy | Precision | Recall | F1 Score | Coverage | False-Answer Rate (FAR) | False-Abstention Rate (FAbR) |
-| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
-| **Always Answer (Baseline)** | 0.4820 | **1.0000** | 0.6505 | 1.0000 (100.0%) | 1.0000 (100.0%) | **0.0000 (0.0%)** |
-| **BM25 Threshold ($\tau$)** | 0.4810 | 0.9959 | 0.6486 | 0.9980 (99.8%) | 1.0000 (100.0%) | 0.0042 (0.4%) |
-| **Answerability Classifier** | **0.8231** | 0.8880 | **0.8543** | 0.5200 (52.0%) | **0.1776 (17.8%)** | 0.1120 (11.2%) |
+This repository implements and evaluates **selective prediction (abstention)** on SQuAD 2.0 using BM25 passage retrieval, logit-based span extraction with `deepset/roberta-base-squad2`, and three decision strategies:
 
-*Metrics definition:*
-- **Precision:** Correct answers divided by total answers provided.
-- **FAR (False-Answer Rate):** Percentage of unanswerable questions incorrectly given an answer ($1.00 \to 0.18$).
-- **FAbR (False-Abstention Rate):** Percentage of answerable questions incorrectly rejected ($0.11$).
+1. **Always Answer (Baseline):** Emits the reader's best non-empty span (`100%` coverage, zero abstention).
+2. **BM25 Threshold Heuristic:** Abstains when the top BM25 score falls below a validation-tuned cutoff ($\tau_{\text{BM25}} = 9.41$).
+3. **Answerability Classifier:** Validation-selected gating model over 14 inference-available retrieval/reader signals, choosing the operating threshold ($\tau = 0.55$) on validation data to maximize coverage subject to $\text{FAR} \le 0.15$.
 
-### Key Insights
-- **Retrieval Threshold Ineffectiveness:** BM25 retrieval scores alone are essentially incapable of distinguishing answerable from unanswerable queries (reducing FAR by 0% and coverage only to 99.8%). Unanswerable queries often share rich surface-level lexical overlap with corpus passages.
-- **Power of Joint Evidence:** The multi-feature classifier achieves an **82.2% relative reduction in False-Answer Rate** (from 100% down to 17.8%) while maintaining an $F_1$ score of **85.4%** on answerable queries. Reader uncertainty combined with retrieval score dynamics provides the decisive discriminative signal.
+Every metric in this README comes directly from [`scripts/run_experiments.py`](scripts/run_experiments.py) outputs in `results/`.
 
 ---
 
-## 🏗 System Architecture
+## Before vs. After Engineering Fixes
 
-The end-to-end pipeline decomposes into five tightly coupled stages:
+Reproducing the pre-fix baseline (`results/baseline_before/`, $N_{\text{test}}=100$) uncovered broken `no_answer_probability` extraction (always `0.0`), empty-span domination under Hugging Face's QA pipeline, missing `questions_clean.csv` generation from raw JSON, and `train-v2.0` contamination with `deepset/roberta-base-squad2`. Comparing before vs. after on held-out test evaluations:
+
+| Metric (`Answerability Classifier`) | Before Baseline (`N=100`, pre-fix) | After Fixes (`N=300`, `dev-v2.0`) |
+| :--- | :---: | :---: |
+| **Source Split** | Mixed splits (`train-v2.0` leakage) | Strict `dev-v2.0` only (0 overlap with reader training) |
+| **BM25 Corpus** | Split-only (`~98–300` passages) | All `1,204` `dev-v2.0` passages (`20,239` in demo app) |
+| **Reader Scoring** | HF `pipeline()`, `no_answer_prob = 0.0` constant | Direct logit decoding (`null_score_diff`, sliding window) |
+| **Precision** | 0.4941 | **0.7857** |
+| **Recall** | 0.8400 | 0.8067 |
+| **F1 Score** | 0.6222 | **0.7961** |
+| **Coverage** | 0.8500 | 0.5133 |
+| **False-Answer Rate (FAR)** | 0.8600 | **0.2200** (`95% CI [0.1543, 0.2847]`) |
+| **Accepted Exact Match** | 0.0118 | **0.6818** |
+| **Overall Exact Match** | 0.0800 | **0.7400** |
+| **Overall Token F1** | 0.0800 | **0.7596** |
+
+---
+
+## Key Empirical Results (Held-Out Test Set)
+
+### 1. Retrieval Diagnostics (`BM25Okapi`, `1,204` `dev-v2.0` Passages)
+
+From `results/retrieval_recall_summary.csv`:
+
+| Split | Questions | Answerable Queries | Recall@1 | Recall@5 |
+| :--- | :---: | :---: | :---: | :---: |
+| Train | 900 | 450 | 0.7911 | 0.9267 |
+| Validation | 300 | 150 | 0.8333 | 0.9333 |
+| Test | 300 | 150 | **0.8133** | **0.9533** (`143/150`) |
+
+### 2. Validation Model Selection ($N = 300$, Goal: Max Coverage @ $\text{Val FAR} \le 0.15$)
+
+From `results/validation_model_comparison.csv`:
+
+| Candidate Model | Val AUROC | Val AUPRC | Selected $\tau$ | Val Cov | Val Prec | Val Rec | Val F1 | Val FAR | Max Val F1 |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **Null-Score Diff (1 feat)** *(selected)* | **0.9130** | **0.9155** | **0.550** | **0.4733** | 0.8451 | **0.8000** | **0.8219** | 0.1467 | 0.8415 |
+| Logistic Regression (14 extended) | 0.8979 | 0.8881 | 0.615 | 0.4533 | 0.8456 | 0.7667 | 0.8042 | 0.1400 | **0.8443** |
+| Logistic Regression (11 base) | 0.9009 | 0.8932 | 0.615 | 0.4500 | **0.8519** | 0.7667 | 0.8070 | **0.1333** | 0.8434 |
+| Gradient Boosting (14 extended) | 0.9011 | 0.8987 | 0.665 | 0.4467 | 0.8358 | 0.7467 | 0.7887 | 0.1467 | 0.8333 |
+| Gradient Boosting (11 base) | 0.8991 | 0.8970 | 0.655 | 0.4400 | 0.8333 | 0.7333 | 0.7801 | 0.1467 | 0.8364 |
+
+- `deepset/roberta-base-squad2` was trained directly with the `[CLS]` null-vs-span objective on SQuAD 2.0, so univariate logistic calibration of `null_score_diff` achieved the highest validation AUROC (`0.9130`) and highest coverage (`0.4733`) under $\text{FAR} \le 0.15$.
+- The serialized pipeline (`models/answerability_logreg.joblib`) preserves the full 14-feature input schema (`SimpleImputer` over `FEATURES` -> `ColumnTransformer` selecting `null_score_diff` -> `StandardScaler` -> `LogisticRegression`).
+
+### 3. Held-Out Test Strategy Comparison ($N = 300$, 7 Unseen `dev-v2.0` Articles)
+
+From `results/strategy_comparison.csv`, `results/answer_quality_by_strategy.csv`, and `results/bootstrap_confidence_intervals.csv`:
+
+| Strategy | Prec | Rec | F1 | Acc | Cov | FAR | FAbR | AUROC | Accepted EM | Overall EM | Overall Token F1 |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **Always answer** | 0.5000 | **1.0000** | 0.6667 | 0.5000 | **1.0000** | 1.0000 | **0.0000** | 0.5000 | 0.4000 | 0.4000 | 0.4251 |
+| **BM25 threshold ($\tau=9.41$)** | 0.4966 | 0.9867 | 0.6607 | 0.4933 | 0.9933 | 1.0000 | 0.0133 | 0.5719 | 0.3960 | 0.3933 | 0.4184 |
+| **Answerability classifier ($\tau=0.55$)** | **0.7857** | 0.8067 | **0.7961** | **0.7933** | 0.5133 | **0.2200** | 0.1933 | **0.8829** | **0.6818** | **0.7400** | **0.7596** |
+
+- **Raw reader quality on test answerable queries:** `EM = 0.8000`, `Token F1 = 0.8502` across all `150` answerable test questions (`EM = 0.8322`, `Token F1 = 0.8814` on the `143` where top-5 retrieval contained the gold passage).
+- **Selected classifier 95% bootstrap confidence intervals ($B = 2{,}000$):** Precision `[0.7208, 0.8507]`, Recall `[0.7419, 0.8679]`, F1 `[0.7448, 0.8445]`, Coverage `[0.4566, 0.5667]`, FAR `[0.1543, 0.2847]`, FAbR `[0.1321, 0.2581]`, Overall EM `[0.6900, 0.7900]`, AUROC `[0.8426, 0.9198]`.
+- **Key insights:** BM25 thresholding fails (`FAR = 1.0000`, `AUROC = 0.5719`) because SQuAD 2.0 unanswerable questions are adversarially crafted with high lexical overlap against distractor passages. Calibrating `null_score_diff` cuts FAR from `1.00` to `0.22` while lifting end-to-end Overall Exact Match from `0.4000` to `0.7400`.
+
+### 4. Held-Out Test Model Comparison (Post-Selection Audit)
+
+From `results/phase4_model_test_comparison.csv`:
+
+| Model | Test AUROC | Test AUPRC | AURC (Gating) | AURC (QA Risk) | Cov | F1 | FAR | Accepted EM | Overall EM |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **Null-Score Diff (1 feat)** *(selected)* | **0.8829** | **0.8753** | **0.2238** | **0.3108** | **0.5133** | **0.7961** | 0.2200 | 0.6818 | 0.7400 |
+| Logistic Regression (11 base) | 0.8803 | 0.8620 | 0.2314 | 0.3150 | 0.4833 | 0.7864 | 0.1933 | 0.6966 | 0.7400 |
+| Logistic Regression (14 extended) | 0.8825 | 0.8726 | 0.2254 | 0.3178 | 0.4833 | 0.7932 | **0.1867** | **0.7034** | **0.7467** |
+| Gradient Boosting (11 base) | 0.8780 | 0.8674 | 0.2285 | 0.3208 | 0.4833 | 0.7932 | **0.1867** | **0.7034** | **0.7467** |
+| Gradient Boosting (14 extended) | 0.8767 | 0.8576 | 0.2353 | 0.3232 | 0.4767 | 0.7782 | 0.1933 | 0.6993 | 0.7367 |
+
+---
+
+## System Architecture
 
 ```
-                  ┌──────────────────────┐
-                  │    User Question     │
-                  └──────────┬───────────┘
-                             │
-                             ▼
-                  ┌──────────────────────┐
-                  │      BM25 Index      │
-                  │ (Okapi k1=1.5, b=.75)│
-                  └──────────┬───────────┘
-                             │
-                             ▼
-             ┌───────────────────────────────┐
-             │   Top-k Passage Retrieval     │
-             │            (k = 5)            │
-             └───────┬───────────────┬───────┘
-                     │               │
-  [Retrieval Features]               │ Top-1 Passage
-                     │               ▼
-                     │   ┌───────────────────────┐
-                     │   │     RoBERTa Reader    │
-                     │   │ (roberta-base-squad2) │
-                     │   └───────────┬───────────┘
-                     │               │
-                     │       [Reader Features]
-                     ▼               ▼
-             ┌───────────────────────────────┐
-             │ 10-Feature Vector Extraction  │
-             └───────────────┬───────────────┘
-                             │
-                             ▼
-             ┌───────────────────────────────┐
-             │   Answerability Classifier    │
-             │   (StandardScaler + LogReg)   │
-             └───────────────┬───────────────┘
-                             │
-               P(is_answerable) >= 0.42 ?
-                             │
-              ┌──────────────┴──────────────┐
-              │                             │
-          [YES]                            [NO]
-              ▼                             ▼
-  ┌───────────────────────┐     ┌───────────────────────┐
-  │  Emit Extracted Span  │     │   Abstain Token (∅)   │
-  │  (Predicted Answer)   │     │  "Cannot be answered" │
-  └───────────────────────┘     └───────────────────────┘
+User Question
+      │
+      ▼
+BM25Okapi Retriever (k = 5; 1,204 dev-v2.0 passages in eval / 20,239 in app)
+      │
+      ▼
+deepset/roberta-base-squad2 Reader (sliding window max_length=384, stride=128)
+  • Real [CLS] null score & best non-null span logit score across top-k passages
+  • Non-empty span preference (falls back to empty only if all candidates are empty)
+      │
+      ▼
+14-Feature Operational Extractor (no source_passage_retrieved leakage)
+      │
+      ▼
+Calibrated Answerability Classifier (Null-Score Diff Logistic Regression, tau = 0.55)
+      ├── P(answerable) >= tau ──▶ Return Best Non-Empty Span
+      └── P(answerable) <  tau ──▶ ABSTAIN (empty / withheld)
 ```
 
 ---
 
-## 🔍 Engineered Features
+## Engineered Features (14 Inference-Available Signals)
 
-The classifier uses **10 inference-available features** extracted from the retrieval stage and neural reader:
+`source_passage_retrieved` is strictly excluded from model features and kept only for offline retrieval recall diagnostics.
 
-| Feature Name | Category | Type | Description |
-| :--- | :--- | :--- | :--- |
-| `top_bm25_score` | Retrieval | Float | Highest BM25 score among retrieved passages: $\max_{p \in \mathcal{P}_k} \text{score}(q, p)$ |
-| `second_bm25_score` | Retrieval | Float | Score of the second highest ranked candidate passage |
-| `bm25_score_gap` | Retrieval | Float | Score margin: $\text{top\_bm25\_score} - \text{second\_bm25\_score}$ |
-| `mean_topk_bm25` | Retrieval | Float | Average retrieval score across all $k=5$ passages |
-| `qa_score` | Reader | Float | Confidence logit / softmax probability of the top extracted span |
-| `qa_no_answer_probability` | Reader | Float | Probability assigned by RoBERTa to the empty / impossible span |
-| `predicted_answer_length` | Reader | Integer | Whitespace word count of the extracted span |
-| `answer_nonempty` | Reader | Binary | Boolean flag indicating whether the predicted answer string is non-empty |
-| `question_length` | Query | Integer | Whitespace-delimited word count of the input question |
-| `question_token_count` | Query | Integer | Count of unique alphanumeric tokens in the question |
-
-> **Feature Parity & Leakage Prevention:** `source_passage_retrieved` (whether the original gold Wikipedia paragraph ID was retrieved) was **strictly removed** from the classifier's predictive feature set. Because gold paragraph IDs do not exist for new user questions at runtime, including it would introduce feature leakage. It is retained solely for offline retrieval diagnostics.
-
----
-
-## 🛡 Methodology & Experimental Rigor
-
-1. **Dataset:** SQuAD 2.0 (Stanford Question Answering Dataset), combining 100k answerable questions with 50k adversarial unanswerable questions written by crowdworkers to look identical to answerable questions.
-2. **Leak-Free Article-Level Splitting:**
-   - Standard random question splitting introduces severe **data leakage**; queries from the same Wikipedia article share passages, artificially inflating retrieval scores.
-   - We implement strict **article-level stratified partitioning**: all questions and contexts belonging to an article are restricted to a single split.
-3. **Partition Sizes (Maximum 500 Examples Total):**
-   - **Train:** 300 questions (150 answerable / 150 unanswerable — 50%/50%; 176 unique articles)
-   - **Validation:** 100 questions (50 answerable / 50 unanswerable — 50%/50%; 61 unique articles)
-   - **Test:** 100 questions (50 answerable / 50 unanswerable — 50%/50%; 55 unique articles)
-   - **Random Seed:** Fixed seed 42; 0 article overlap between train, val, and test.
-4. **Classifier Pipeline:**
-   ```python
-   Pipeline([
-       ('imputer', SimpleImputer(strategy='median')),
-       ('scaler', StandardScaler()),
-       ('classifier', LogisticRegression(max_iter=2000, class_weight='balanced', random_state=42))
-   ])
-   ```
-   - Tuned decision threshold $\tau = 0.42$ maximizes positive-class $F_1$ on validation (validation $F_1 = 0.6912$).
-   - BM25 cutoff threshold $\tau_{\text{BM25}} = 13.15$ tuned on validation data.
+| Feature Name | Category | Description |
+| :--- | :--- | :--- |
+| `top_bm25_score` | Retrieval | Highest BM25 score among top-5 retrieved passages |
+| `second_bm25_score` | Retrieval | Second-highest BM25 score among top-5 passages |
+| `bm25_score_gap` | Retrieval | Margin `top_bm25_score - second_bm25_score` |
+| `mean_topk_bm25` | Retrieval | Mean BM25 score across retrieved passages |
+| `qa_score` | Reader | Softmax-normalized span confidence vs. null score of selected candidate |
+| `qa_no_answer_probability` | Reader | Real `[CLS]` null probability derived from `(null_score, best_span_score)` |
+| `null_score_diff` | Reader | Raw logit difference `null_score - best_span_score` (negative = answerable) |
+| `predicted_answer_length` | Reader | Word count of the selected span |
+| `answer_nonempty` | Reader | Binary indicator (`1.0` if extracted span is non-empty, else `0.0`) |
+| `question_length` | Query | Whitespace word count of the question |
+| `question_token_count` | Query | Unique alphanumeric token count in the question |
+| `span_score_margin` | Multi-Passage | Top non-empty passage `qa_score` minus runner-up non-empty passage `qa_score` |
+| `passage_answer_agreement` | Multi-Passage | Fraction of top-k passages agreeing on the normalized answer |
+| `question_passage_overlap` | Query-Passage | Token overlap ratio between question and selected passage |
 
 ---
 
-## 📁 Repository Structure
+## Methodology & Experimental Rigor
+
+- **No reader-training contamination:** Since `deepset/roberta-base-squad2` was trained on SQuAD 2.0 `train-v2.0`, all experiment splits are drawn strictly from `dev-v2.0` (`11,873` questions, `35` articles, `1,204` paragraphs).
+- **Article-level partitioning (`GroupShuffleSplit`, seed `42`):** `900` Train (`21` articles) / `300` Validation (`7` articles) / `300` Test (`7` articles), balanced `50%/50%` answerable/unanswerable with `0` article overlap across splits.
+- **Full-source retrieval corpus:** Evaluation indexes all `1,204` passages from `dev-v2.0` (cached QA outputs stored in `results/cache/dev_qa_pair_cache.jsonl`).
+- **Validation-only threshold & model selection:** All 5 candidate models and $\tau$ values were selected strictly on validation (`N=300`) before single-pass test evaluation.
+
+---
+
+## Repository Structure
 
 ```
 Rag_ab/
-├── academic_report/                 # Complete 45-page academic report & LaTeX source
-│   ├── main.tex                    # Master LaTeX file
-│   ├── main.pdf                    # Compiled IEEE-compliant formal report
-│   ├── references.bib              # BibTeX literature citations
-│   ├── README.md                   # Report-specific build instructions
-│   ├── chapters/                   # 9 structured thesis chapters
-│   │   ├── 01_introduction.tex
-│   │   ├── 02_background.tex
-│   │   ├── 03_methodology.tex
-│   │   ├── 04_architecture.tex
-│   │   ├── 05_experiments.tex
-│   │   ├── 06_results.tex
-│   │   ├── 07_error_analysis.tex
-│   │   ├── 08_discussion.tex
-│   │   └── 09_conclusion.tex
-│   ├── appendices/                 # Appendix A (environment, features, code)
-│   └── figures/                    # Publication-grade figures & diagrams
-├── notebooks/                      # Experimental pipeline notebooks (01 to 09)
-│   ├── 01_dataset_exploration.ipynb
-│   ├── 02_data_preprocessing.ipynb
-│   ├── 03_dataset_splitting.ipynb
-│   ├── 04_bm25_retrieval.ipynb
-│   ├── 05_question_answering.ipynb
-│   ├── 06_abstention_strategies.ipynb
-│   ├── 07_answerability_classifier.ipynb
-│   ├── 08_evaluation.ipynb
-│   └── 09_error_analysis.ipynb
-├── models/                         # Serialized trained models
-│   └── answerability_logreg.joblib # Trained logistic regression pipeline
-├── results/                        # Experimental tables, metric CSVs, figures
-│   ├── strategy_comparison.csv
-│   ├── classifier_validation_thresholds.csv
-│   └── figures/
-├── src/                            # Modular Python source package
-│   ├── __init__.py                 # Package exports
-│   ├── data/
-│   │   └── inspect_dataset.py      # Quick inspection of raw SQuAD JSONs
-│   └── pipeline.py                 # Core inference pipeline & selective gating
-├── app.py                          # Interactive Streamlit Web Application
-├── generate_figures.py             # Script generating all 300-DPI thesis figures
-├── requirements.txt                # Pinned dependency requirements
-├── .gitignore                      # Git configuration (filters caches, large data & build artifacts)
-└── README.md                       # Project documentation (this file)
+├── app.py                          # Interactive Streamlit application
+├── generate_figures.py             # Generates 300-DPI figures into results/figures/
+├── requirements.txt                # Pinned Python dependencies
+├── models/
+│   └── answerability_logreg.joblib # Validation-selected calibrated gating model
+├── notebooks/                      # Step-by-step experimental notebooks (01–09)
+├── scripts/
+│   ├── prepare_data.py             # Builds processed CSVs from SQuAD 2.0 raw JSONs
+│   └── run_experiments.py          # Single-command end-to-end experiment runner
+├── src/
+│   ├── __init__.py
+│   ├── data/inspect_dataset.py
+│   └── pipeline.py                 # BM25Retriever, QAReader, 14-feature RAGAbstentionPipeline
+└── tests/                          # Unit tests (evaluation, features, pipeline)
 ```
 
 ---
 
-## 🚀 Installation & Setup
+## Installation & Setup
 
 ### Prerequisites
-- Python 3.11+
-- Git
-- TeX Live or MiKTeX (optional, for compiling LaTeX report)
+- Python 3.11+ (tested on Windows 11 with Python 3.11 / 3.14)
+- Raw SQuAD 2.0 files (`data/raw/train-v2.0.json`, `data/raw/dev-v2.0.json`)
 
-### 1. Clone the Repository
+### Setup
 ```bash
-git clone https://github.com/Yussefech31/Rag_ab.git
-cd Rag_ab
-```
-
-### 2. Set Up Virtual Environment
-```bash
-# On Linux / macOS
-python -m venv rag
-source rag/bin/activate
+git clone https://github.com/Yussefech31/rag_abstention_project.git
+cd rag_abstention_project
 
 # On Windows (PowerShell)
 python -m venv rag
 .\rag\Scripts\Activate.ps1
-```
 
-### 3. Install Dependencies
-```bash
+# On Linux / macOS
+python -m venv rag
+source rag/bin/activate
+
 pip install --upgrade pip
 pip install -r requirements.txt
 ```
 
 ---
 
-## ⚡ Execution & Reproducibility
+## Execution & Reproducibility
 
-### 1. Launch Interactive Streamlit Web Application
-Run the interactive demonstration UI:
+### 1. Run End-to-End Experiments (One Command)
+From a fresh clone, this builds `data/processed/*.csv` from raw JSONs, splits `dev-v2.0` by article, runs/caches logit-based QA inference, tunes on validation, evaluates on test with bootstrap CIs, and generates all CSVs and figures:
+```bash
+python scripts/run_experiments.py
+```
+
+### 2. Run Automated Tests
+```bash
+pytest tests -v
+```
+
+### 3. Launch the Streamlit Application
 ```bash
 streamlit run app.py
 ```
-This launches a browser interface where you can:
-- Select curated answerable and adversarial unanswerable test queries (or enter custom questions).
-- Interactively switch strategies (`Answerability Classifier`, `BM25 Threshold`, `Always Answer`).
-- Adjust the decision threshold slider $\tau \in [0.05, 0.95]$ in real time.
-- Inspect the 10 engineered features and candidate retrieved passages.
 
-### 2. Running the Experimental Notebooks
-Launch Jupyter Lab or Jupyter Notebook:
-```bash
-jupyter lab
-```
-Execute the notebooks in sequence from `01_dataset_exploration.ipynb` to `09_error_analysis.ipynb` to reproduce data splitting, indexing, feature extraction, classifier training, and final test set evaluation.
-
-### 3. Running Automated Tests
-The repository includes a comprehensive unit test suite covering feature extraction, pipeline inference, threshold gating, empty retrieval handling, and evaluation metrics:
-```bash
-pytest tests
-```
-
-### 4. Generating Scientific Figures
-To recreate all publication figures (300 DPI) into `results/figures/`:
+### 4. Regenerate Figures Standalone
 ```bash
 python generate_figures.py
 ```
 
 ---
 
-## 📄 Compiling the Academic Report
+## Scientific Figures
 
-The academic report is written in LaTeX using IEEE/standard academic styling. To compile it from source:
-
-```bash
-cd academic_report
-pdflatex -interaction=nonstopmode main.tex
-bibtex main
-pdflatex -interaction=nonstopmode main.tex
-pdflatex -interaction=nonstopmode main.tex
-```
-
-The resulting `main.pdf` compiles the complete 45-page report with bibliography, table of contents, list of figures, and appendices.
-
----
-
-## 📈 Scientific Figures & Artifacts
-
-The project generates high-resolution analytical figures:
-- **`fig2_dataset_distribution.png`**: Stratified article-level split distribution.
-- **`fig3_bm25_score_distribution.png`**: Score distribution overlap between answerable and unanswerable queries.
-- **`fig4_bm25_scores_per_split.png`**: Consistency of retrieval scores across Train, Validation, and Test.
-- **`fig5_threshold_selection.png`**: Validation grid search for optimal decision threshold $\tau = 0.42$.
-- **`fig6_strategy_comparison.png`**: Precision, Recall, F1, and Coverage comparison across strategies.
-- **`fig7_precision_recall_curve.png`**: PR-AUC trajectory of the selective classifier.
-- **`fig8_confusion_matrix.png`**: Test set confusion matrix showing true vs. predicted answerability.
-- **`fig9_error_analysis.png`**: Categorization of false answers and false abstentions.
+`generate_figures.py` saves all 300-DPI figures to `results/figures/`:
+- `fig2_dataset_distribution.png` — Stratified article-level split counts
+- `fig3_bm25_score_distribution.png` — Answerable vs. unanswerable BM25 overlap
+- `fig4_bm25_scores_per_split.png` — BM25 distributions across splits
+- `fig5_threshold_selection.png` — Validation coverage / FAR / F1 trade-off curve ($\tau = 0.55$)
+- `fig6_strategy_comparison.png` — Precision, Recall, F1, Coverage, FAR across strategies
+- `fig7_precision_recall_curve.png` — Held-out test Precision-Recall trajectory
+- `fig8_confusion_matrix.png` — Test set answerability confusion matrix
+- `fig9_error_analysis.png` — Error breakdown (false answers vs. false abstentions)
+- `fig10_risk_coverage.png` — Selective risk-coverage & AURC curves across candidate models
 
 ---
 
-## 📜 Citation
+## Remaining Limitations
 
-If you find this research or codebase useful in your work, please cite our academic report:
-
-```bibtex
-@techreport{echchahlaoui2027knowing,
-  author      = {Youssef Ech-Chahlaoui and Zouhair Fezzaz},
-  title       = {Knowing When Not to Answer: Abstention in Retrieval-Augmented Question Answering},
-  institution = {Ecole Nationale des Sciences Appliquees de Tetouan (ENSA Tetouan), Universite Abdelmalek Essaadi},
-  year        = {2027},
-  type        = {Research Project Report},
-  address     = {Tetouan, Morocco},
-  note        = {Supervised by Prof. Anas Belcaid}
-}
-```
+1. **Cross-article threshold shift:** Validation (`7` articles) tuned $\tau = 0.550$ for $\text{FAR} \le 0.15$ (`0.1467`), whereas held-out test (`7` unseen articles) yielded $\text{FAR} = 0.2200$ (`95% CI [0.1543, 0.2847]`). Evaluating on only `35` `dev-v2.0` articles total limits stability of validation-selected operating points.
+2. **Corpus & sample scale:** Restricting strictly to `dev-v2.0` avoids overlap with `deepset/roberta-base-squad2` training data (`train-v2.0`), leaving `1,500` balanced queries (`900/300/300`) out of `11,873` dev queries and a `1,204`-passage benchmark index.
+3. **Reader upper bound & SQuAD labels:** System-level answerability differs from dataset labels whenever BM25 misses the gold passage (`4.7%` of answerable test queries at `k=5`) or the reader extracts an imperfect span (`Accepted EM = 0.6818` vs. `Precision = 0.7857`).
+4. **Cross-encoder reranking not included:** `sentence_transformers.CrossEncoder` failed to import under the pinned `transformers==4.57.1` / `huggingface_hub` environment (`BucketNotFoundError` import mismatch), so retrieval uses lexical BM25 only.
+5. **Extractive single-span scope:** Predictions are extractive spans from Wikipedia paragraphs; multi-hop or generative abstention with LLMs is outside this pipeline's scope.

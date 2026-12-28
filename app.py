@@ -2,11 +2,8 @@
 app.py
 Interactive Streamlit Application for Selective Prediction & Abstention in RAG.
 
-Academic Research Project:
 Knowing When Not to Answer: Abstention in Retrieval-Augmented Question Answering
-ENSA Tétouan — Université Abdelmalek Essaâdi (2026–2027)
 Authors: Youssef Ech-Chahlaoui & Zouhair Fezzaz
-Supervisor: Prof. Anas Belcaid
 """
 
 import os
@@ -33,7 +30,7 @@ from src.pipeline import (
 
 # ── Page Configuration ────────────────────────────────────────────────────────
 st.set_page_config(
-    page_title="RAG Abstention Demo | ENSA Tétouan",
+    page_title="RAG Abstention Demo",
     page_icon="🛡️",
     layout="wide",
     initial_sidebar_state="expanded",
@@ -118,10 +115,6 @@ PRESET_EXAMPLES = [
 
 # ── Sidebar ───────────────────────────────────────────────────────────────────
 with st.sidebar:
-    st.image(
-        "https://img.shields.io/badge/ENSA_T%C3%A9touan-Research_Report-blue?style=for-the-badge",
-        use_container_width=True,
-    )
     st.title("⚙️ Control Panel")
 
     # Strategy Selection
@@ -147,24 +140,34 @@ with st.sidebar:
     # Threshold Controls
     st.subheader("2. Decision Threshold")
     if selected_strategy == "classifier":
-        # Load tuned threshold if available
+        default_tau = float(RAGAbstentionPipeline.DEFAULT_CLASSIFIER_THRESHOLD)
         threshold = st.slider(
             "Confidence Threshold (tau):",
             min_value=0.05,
             max_value=0.95,
-            value=0.42,
+            value=default_tau,
             step=0.01,
-            help="Tuned via grid search on validation data to maximize F1 (optimal tau = 0.42).",
+            help=(
+                "Selected on validation data (SQuAD 2.0 dev-v2.0) to maximize coverage "
+                f"subject to False-Answer Rate <= 0.15 (optimal tau = {default_tau:.2f})."
+            ),
         )
-        st.caption("💡 **Validation-tuned threshold:** `tau = 0.42` balances coverage and precision.")
+        st.caption(
+            f"💡 **Validation-tuned threshold:** `tau = {default_tau:.2f}` "
+            "(selected on validation for max coverage at FAR ≤ 0.15)."
+        )
     elif selected_strategy == "bm25_threshold":
+        default_bm25_tau = float(RAGAbstentionPipeline.DEFAULT_BM25_THRESHOLD)
         threshold = st.slider(
             "BM25 Score Cutoff:",
             min_value=0.0,
             max_value=50.0,
-            value=13.15,
+            value=default_bm25_tau,
             step=0.25,
-            help="Abstain if top BM25 retrieval score is below this cutoff (validation-tuned tau = 13.15).",
+            help=(
+                "Abstain if top BM25 retrieval score is below this cutoff "
+                f"(validation-tuned tau = {default_bm25_tau:.2f})."
+            ),
         )
     else:
         threshold = 0.0
@@ -180,29 +183,27 @@ with st.sidebar:
     if DEFAULT_PASSAGES_CLEAN.exists():
         corpus_options["Full SQuAD 2.0 Corpus (20,239 passages)"] = str(DEFAULT_PASSAGES_CLEAN)
     if DEFAULT_TEST_SPLIT.exists():
-        corpus_options["Held-out Test Split (98 passages)"] = str(DEFAULT_TEST_SPLIT)
+        corpus_options["Held-out dev-v2.0 Test Split"] = str(DEFAULT_TEST_SPLIT)
     if corpus_options:
         selected_corpus_label = st.selectbox(
             "Indexed passage collection:",
             options=list(corpus_options.keys()),
             index=0,
-            help="Use the full corpus for reliable retrieval across all topics, or restrict to the 98-passage test split.",
+            help="Use the full corpus for reliable retrieval across all topics, or restrict to the held-out test split.",
         )
         selected_corpus_path = corpus_options[selected_corpus_label]
     else:
         selected_corpus_path = None
 
     st.markdown("---")
-    st.markdown("### 🎓 Academic Context")
+    st.markdown("### 🧪 Experiment Context")
     st.markdown(
         """
         - **Project:** RAG Selective Abstention  
-        - **Dataset:** SQuAD 2.0 (500 Balanced Examples)  
-        - **Splits:** 300 Train / 100 Val / 100 Test  
-        - **Models:** BM25Okapi + RoBERTa-SQuAD2 + LogReg (10 Features)  
-        - **Institution:** ENSA Tétouan (UAE)  
+        - **Eval Dataset:** SQuAD 2.0 `dev-v2.0` (1,500 Balanced Examples)  
+        - **Splits:** 900 Train / 300 Val / 300 Test (0 article overlap)  
+        - **Models:** BM25Okapi + `deepset/roberta-base-squad2` + Null-Score Diff Calibrated Classifier (14 Features)  
         - **Authors:** Youssef Ech-Chahlaoui & Zouhair Fezzaz  
-        - **Supervisor:** Prof. Anas Belcaid (2026–2027)  
         """
     )
 
@@ -260,7 +261,7 @@ if submit_button:
     if not query_text.strip():
         st.warning("Please enter a question before running inference.")
     else:
-        with st.spinner("Executing BM25 retrieval, RoBERTa reading, and 10-feature evaluation..."):
+        with st.spinner(f"Executing BM25 retrieval, RoBERTa reading, and {len(FEATURES)}-feature evaluation..."):
             start_time = time.time()
             result = pipeline.predict(
                 question=query_text.strip(),
@@ -355,7 +356,10 @@ if submit_button:
                             "Word count of predicted span" if k == "predicted_answer_length" else
                             "Indicator whether predicted span is non-empty" if k == "answer_nonempty" else
                             "Word count of question" if k == "question_length" else
-                            "Unique alphanumeric token count in question"
+                            "Unique alphanumeric token count in question" if k == "question_token_count" else
+                            "Top non-empty vs. runner-up passage QA score margin" if k == "span_score_margin" else
+                            "Fraction of top-k passages agreeing on normalized answer" if k == "passage_answer_agreement" else
+                            "Question-to-selected-passage token Jaccard/overlap ratio"
                         ),
                     }
                     for k, v in feat_dict.items()
@@ -411,13 +415,30 @@ if submit_button:
         with tab_benchmark:
             st.markdown("#### Test Set Comparative Evaluation (Dynamically Loaded)")
             st.markdown(
-                "Results loaded from `results/strategy_comparison.csv` on the strictly held-out test split (100 examples: 50 answerable, 50 unanswerable):"
+                "Results loaded from `results/strategy_comparison.csv` on the strictly held-out SQuAD 2.0 `dev-v2.0` test split "
+                "(300 examples across 7 unseen articles: 150 answerable, 150 unanswerable):"
             )
 
             sc_path = PROJECT_ROOT / "results" / "strategy_comparison.csv"
             if sc_path.exists():
                 actual_sc = pd.read_csv(sc_path)
-                display_cols = [c for c in ["strategy", "precision", "recall", "f1", "accuracy", "coverage", "false_answer_rate", "false_abstention_rate", "exact_match", "token_f1"] if c in actual_sc.columns]
+                display_cols = [
+                    c for c in [
+                        "strategy",
+                        "precision",
+                        "recall",
+                        "f1",
+                        "accuracy",
+                        "coverage",
+                        "false_answer_rate",
+                        "false_abstention_rate",
+                        "auroc",
+                        "accepted_exact_match",
+                        "exact_match",
+                        "token_f1",
+                    ]
+                    if c in actual_sc.columns
+                ]
                 st.dataframe(actual_sc[display_cols], use_container_width=True, hide_index=True)
             else:
                 st.info("Evaluation results file `results/strategy_comparison.csv` not yet generated. Run `scripts/run_experiments.py`.")
@@ -425,6 +446,6 @@ if submit_button:
 # ── Footer ────────────────────────────────────────────────────────────────────
 st.markdown("---")
 st.markdown(
-    "<center><small>ENSA Tétouan — Université Abdelmalek Essaâdi | Academic Research Project 2026–2027 | Supervised by Prof. Anas Belcaid</small></center>",
+    "<center><small>Knowing When Not to Answer — RAG Selective Abstention | Youssef Ech-Chahlaoui & Zouhair Fezzaz</small></center>",
     unsafe_allow_html=True,
 )
