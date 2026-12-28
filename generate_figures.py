@@ -1,6 +1,6 @@
 """
 generate_figures.py
-Generates all scientific figures for the RAG Abstention academic report.
+Generates all scientific figures for the RAG Abstention study into results/figures/.
 Run from the project root: python generate_figures.py
 """
 
@@ -24,9 +24,7 @@ ROOT     = os.path.dirname(os.path.abspath(__file__))
 RES      = os.path.join(ROOT, "results")
 SPLITS   = os.path.join(ROOT, "data", "splits")
 FIG      = os.path.join(RES,  "figures")
-ACAD_FIG = os.path.join(ROOT, "academic_report", "figures")
 os.makedirs(FIG, exist_ok=True)
-os.makedirs(ACAD_FIG, exist_ok=True)
 
 # ── Style ──────────────────────────────────────────────────────────────────────
 try:
@@ -45,10 +43,8 @@ skipped  = []
 
 def savefig(name, fig=None):
     path = os.path.join(FIG, name)
-    acad_path = os.path.join(ACAD_FIG, name)
     f = fig or plt.gcf()
     f.savefig(path, dpi=DPI, bbox_inches="tight")
-    f.savefig(acad_path, dpi=DPI, bbox_inches="tight")
     plt.close("all")
     created.append(name)
     print(f"  ✓ saved {name}")

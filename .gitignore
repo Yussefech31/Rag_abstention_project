@@ -77,22 +77,7 @@ data/splits/
 results/
 experiments/
 
-# LaTeX Auxiliary Build Files (Keep .tex, .bib, .png, .pdf, README.md)
-academic_report/*.aux
-academic_report/*.bbl
-academic_report/*.blg
-academic_report/*.lof
-academic_report/*.log
-academic_report/*.lot
-academic_report/*.out
-academic_report/*.toc
-academic_report/*.synctex.gz
-academic_report/*.fdb_latexmk
-academic_report/*.fls
-academic_report/*.nav
-academic_report/*.snm
-academic_report/*.vrb
-
+# LaTeX Auxiliary Build Files
 *.aux
 *.bbl
 *.blg
