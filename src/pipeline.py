@@ -5,8 +5,8 @@ End-to-End Inference Pipeline for Selective Prediction & Abstention in RAG.
 Stages:
 1. Lexical Retrieval (BM25Okapi over indexed passage corpus)
 2. Neural Reading (deepset/roberta-base-squad2 extractive span prediction)
-3. 11-Dimensional Feature Extraction (retrieval dynamics + reader uncertainty)
-4. Decision Engine (Classifier gating with threshold tau = 0.28, BM25 threshold, or Always Answer)
+3. 10-Dimensional Feature Extraction (retrieval dynamics + reader uncertainty)
+4. Decision Engine (Classifier gating with threshold tau = 0.42, BM25 threshold, or Always Answer)
 """
 
 import os
@@ -60,6 +60,58 @@ def token_set(text: str) -> set:
     return set(TOKEN_SET_RE.findall(str(text).lower()))
 
 
+def compute_qa_no_answer_probability(
+    answer: str,
+    qa_score: float,
+    raw_no_answer_prob: Optional[float] = None,
+) -> float:
+    """
+    Compute a consistent no-answer probability from QA reader outputs.
+    Uses raw_no_answer_prob if explicitly provided by the backend; otherwise
+    returns 1.0 - qa_score when the answer is empty, or 0.0 when non-empty.
+    """
+    if raw_no_answer_prob is not None:
+        return float(raw_no_answer_prob)
+    if str(answer or "").strip() == "":
+        return float(1.0 - float(qa_score))
+    return 0.0
+
+
+def select_best_candidate(candidates: List[Dict[str, Any]]) -> Dict[str, Any]:
+    """
+    Select the best QA candidate across retrieved passages.
+    Prefers candidates with a non-empty answer span (maximizing qa_score);
+    falls back to the highest-scoring candidate (empty answer) only if all are empty.
+    """
+    if not candidates:
+        return {
+            "passage_id": None,
+            "answer": "",
+            "qa_score": 0.0,
+            "qa_no_answer_probability": 1.0,
+        }
+
+    def _score(cand: Dict[str, Any]) -> float:
+        return float(cand.get("qa_score", cand.get("score", 0.0)) or 0.0)
+
+    non_empty = [c for c in candidates if str(c.get("answer", "") or "").strip()]
+    pool = non_empty if non_empty else candidates
+    chosen = dict(max(pool, key=_score))
+
+    answer = str(chosen.get("answer", "") or "").strip()
+    qa_score = _score(chosen)
+    raw_no_ans = chosen.get("no_answer_probability", chosen.get("qa_no_answer_probability"))
+
+    chosen["answer"] = answer
+    chosen["qa_score"] = qa_score
+    chosen["qa_no_answer_probability"] = compute_qa_no_answer_probability(
+        answer=answer,
+        qa_score=qa_score,
+        raw_no_answer_prob=raw_no_ans,
+    )
+    return chosen
+
+
 # ── Data Classes ───────────────────────────────────────────────────────────────
 @dataclass
 class Passage:
@@ -85,6 +137,7 @@ class RAGResult:
     best_passage: Optional[Dict[str, Any]]
     retrieved_passages: List[Dict[str, Any]]
     features: Dict[str, float]
+    null_score_diff: float = 0.0
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)
@@ -155,76 +208,267 @@ class BM25Retriever:
         return results
 
 
+def decode_qa_windows(
+    context: str,
+    window_logits: List[Tuple[np.ndarray, np.ndarray, List[Optional[int]], List[Tuple[int, int]]]],
+    max_answer_len: int = 30,
+) -> Dict[str, Any]:
+    """
+    Decode real null score, best non-null span score, null-vs-span score difference,
+    and normalized probabilities from start/end logits across sliding windows.
+    """
+    if not str(context or "").strip() or not window_logits:
+        return {
+            "answer": "",
+            "qa_score": 0.0,
+            "best_span_score": 0.0,
+            "null_score": 0.0,
+            "null_score_diff": 0.0,
+            "qa_no_answer_probability": 1.0,
+        }
+
+    best_span: Optional[Dict[str, Any]] = None
+    min_null_prob = 1.0
+    null_logit_at_min = 0.0
+
+    for s_log, e_log, seq_ids, offsets in window_logits:
+        s_arr = np.asarray(s_log, dtype=np.float64)
+        e_arr = np.asarray(e_log, dtype=np.float64)
+        is_ctx = np.array([sid == 1 for sid in seq_ids], dtype=bool)
+        valid_mask = is_ctx.copy()
+        valid_mask[0] = True  # Keep CLS/<s> unmasked for null probability
+
+        s_masked = np.where(valid_mask, s_arr, -1e9)
+        e_masked = np.where(valid_mask, e_arr, -1e9)
+
+        s_exp = np.exp(s_masked - s_masked.max())
+        s_prob = s_exp / s_exp.sum()
+        e_exp = np.exp(e_masked - e_masked.max())
+        e_prob = e_exp / e_exp.sum()
+
+        null_logit = float(s_arr[0] + e_arr[0])
+        null_prob = float(s_prob[0] * e_prob[0])
+        if null_prob <= min_null_prob:
+            min_null_prob = null_prob
+            null_logit_at_min = null_logit
+
+        if not is_ctx.any():
+            continue
+
+        s_ctx_prob = np.where(is_ctx, s_prob, 0.0)
+        e_ctx_prob = np.where(is_ctx, e_prob, 0.0)
+        outer_prob = np.tril(np.triu(np.outer(s_ctx_prob, e_ctx_prob), 0), max_answer_len - 1)
+
+        seq_len = len(s_arr)
+        flat_order = np.argsort(-outer_prob.ravel())[:15]
+        for flat_i in flat_order:
+            si, ei = divmod(int(flat_i), seq_len)
+            sc_prob = float(outer_prob[si, ei])
+            if sc_prob <= 0.0:
+                break
+            c_start, _ = offsets[si]
+            _, c_end = offsets[ei]
+            if c_end <= c_start:
+                continue
+            ans = context[c_start:c_end].strip()
+            if ans:
+                span_logit = float(s_arr[si] + e_arr[ei])
+                if best_span is None or sc_prob > best_span["qa_score"]:
+                    best_span = {
+                        "answer": ans,
+                        "qa_score": sc_prob,
+                        "best_span_score": span_logit,
+                    }
+                break
+
+    if best_span is None:
+        return {
+            "answer": "",
+            "qa_score": 0.0,
+            "best_span_score": 0.0,
+            "null_score": float(null_logit_at_min),
+            "null_score_diff": 0.0,
+            "qa_no_answer_probability": float(min_null_prob),
+        }
+
+    return {
+        "answer": best_span["answer"],
+        "qa_score": best_span["qa_score"],
+        "best_span_score": best_span["best_span_score"],
+        "null_score": float(null_logit_at_min),
+        "null_score_diff": float(null_logit_at_min - best_span["best_span_score"]),
+        "qa_no_answer_probability": float(min_null_prob),
+    }
+
+
 # ── Extractive QA Reader ───────────────────────────────────────────────────────
 class QAReader:
     """
     Extractive Question Answering Reader using deepset/roberta-base-squad2.
-    Supports lazy model loading to minimize memory footprint until requested.
+    Computes exact start/end logits with sliding-window handling for long contexts
+    and lazy model loading.
     """
 
-    def __init__(self, model_name: str = "deepset/roberta-base-squad2", device: Optional[int] = None):
+    def __init__(
+        self,
+        model_name: str = "deepset/roberta-base-squad2",
+        device: Optional[int] = None,
+        max_length: int = 384,
+        stride: int = 128,
+        max_answer_len: int = 30,
+        batch_size: int = 8,
+    ):
         self.model_name = model_name
         self.device = device
-        self._pipeline = None
+        self.max_length = max_length
+        self.stride = stride
+        self.max_answer_len = max_answer_len
+        self.batch_size = batch_size
+        self._tokenizer = None
+        self._model = None
 
     def _load_pipeline(self):
-        if self._pipeline is None:
+        if self._model is None or self._tokenizer is None:
             import torch
-            from transformers import pipeline
+            from transformers import AutoTokenizer, AutoModelForQuestionAnswering
 
             if self.device is None:
                 self.device = 0 if torch.cuda.is_available() else -1
 
-            logger.info("Loading QA pipeline: %s (device=%d)...", self.model_name, self.device)
-            self._pipeline = pipeline(
-                "question-answering",
-                model=self.model_name,
-                tokenizer=self.model_name,
-                device=self.device,
-            )
+            logger.info("Loading QA model: %s (device=%d)...", self.model_name, self.device)
+            self._tokenizer = AutoTokenizer.from_pretrained(self.model_name)
+            self._model = AutoModelForQuestionAnswering.from_pretrained(self.model_name)
+            if self.device >= 0 and torch.cuda.is_available():
+                self._model.to(f"cuda:{self.device}")
+            self._model.eval()
             logger.info("QA Reader ready.")
 
-    def extract_answer(self, question: str, context: str) -> Dict[str, Any]:
-        """Extract answer span from single context string."""
-        self._load_pipeline()
-        try:
-            pred = self._pipeline(
-                question=question,
-                context=context,
-                handle_impossible_answer=True,
-            )
-            return {
-                "answer": str(pred.get("answer", "")).strip(),
-                "qa_score": float(pred.get("score", 0.0)),
-                "qa_no_answer_probability": float(pred.get("no_answer_probability", 0.0)),
-            }
-        except Exception as e:
-            logger.warning("Error running QA Reader on context: %s", e)
-            return {
+    def extract_batch(self, pairs: List[Tuple[str, str]]) -> List[Dict[str, Any]]:
+        """Run batched, sliding-window extractive QA over (question, context) pairs."""
+        if not pairs:
+            return []
+
+        valid_indices = [
+            idx for idx, (q, c) in enumerate(pairs)
+            if str(q or "").strip() and str(c or "").strip()
+        ]
+        results: List[Dict[str, Any]] = [
+            {
                 "answer": "",
                 "qa_score": 0.0,
+                "best_span_score": 0.0,
+                "null_score": 0.0,
+                "null_score_diff": 0.0,
                 "qa_no_answer_probability": 1.0,
             }
+            for _ in pairs
+        ]
+        if not valid_indices:
+            return results
+
+        import torch
+        self._load_pipeline()
+
+        valid_pairs = [pairs[i] for i in valid_indices]
+        enc = self._tokenizer(
+            [str(q) for q, _ in valid_pairs],
+            [str(c) for _, c in valid_pairs],
+            truncation="only_second",
+            max_length=self.max_length,
+            stride=self.stride,
+            return_overflowing_tokens=True,
+            return_offsets_mapping=True,
+            padding=False,
+        )
+
+        n_win = len(enc["input_ids"])
+        sample_map = enc["overflow_to_sample_mapping"]
+        order = sorted(range(n_win), key=lambda i: len(enc["input_ids"][i]))
+        start_logits_all: List[Optional[np.ndarray]] = [None] * n_win
+        end_logits_all: List[Optional[np.ndarray]] = [None] * n_win
+
+        pad_id = self._tokenizer.pad_token_id if self._tokenizer.pad_token_id is not None else 1
+        target_device = next(self._model.parameters()).device
+
+        with torch.inference_mode():
+            for b_start in range(0, n_win, self.batch_size):
+                b_idx = order[b_start : b_start + self.batch_size]
+                max_len = max(len(enc["input_ids"][i]) for i in b_idx)
+                ids_batch, mask_batch = [], []
+                for i in b_idx:
+                    seq = enc["input_ids"][i]
+                    pad_len = max_len - len(seq)
+                    ids_batch.append(seq + [pad_id] * pad_len)
+                    mask_batch.append([1] * len(seq) + [0] * pad_len)
+
+                out = self._model(
+                    input_ids=torch.tensor(ids_batch, dtype=torch.long, device=target_device),
+                    attention_mask=torch.tensor(mask_batch, dtype=torch.long, device=target_device),
+                )
+                s_np = out.start_logits.detach().cpu().numpy()
+                e_np = out.end_logits.detach().cpu().numpy()
+                for pos, orig_i in enumerate(b_idx):
+                    seq_len = len(enc["input_ids"][orig_i])
+                    start_logits_all[orig_i] = s_np[pos, :seq_len]
+                    end_logits_all[orig_i] = e_np[pos, :seq_len]
+
+        per_sample: List[List[int]] = [[] for _ in valid_pairs]
+        for w_idx, s_idx in enumerate(sample_map):
+            per_sample[s_idx].append(w_idx)
+
+        for local_i, orig_idx in enumerate(valid_indices):
+            ctx = str(pairs[orig_idx][1])
+            window_data = [
+                (
+                    start_logits_all[w_idx],
+                    end_logits_all[w_idx],
+                    enc.sequence_ids(w_idx),
+                    enc["offset_mapping"][w_idx],
+                )
+                for w_idx in per_sample[local_i]
+            ]
+            results[orig_idx] = decode_qa_windows(
+                context=ctx,
+                window_logits=window_data,
+                max_answer_len=self.max_answer_len,
+            )
+
+        return results
+
+    def extract_answer(self, question: str, context: str) -> Dict[str, Any]:
+        """Extract answer span and logit-based scores from a single context string."""
+        return self.extract_batch([(question, context)])[0]
 
     def read_passages(self, question: str, passages: List[Passage]) -> Tuple[Dict[str, Any], Optional[Passage]]:
         """
         Evaluate question against all candidate passages and select the best answer.
+        Prefers non-empty spans with highest qa_score; falls back to empty only if all are empty.
         Returns (best_pred_dict, best_passage).
         """
         if not passages:
             return {
                 "answer": "",
                 "qa_score": 0.0,
+                "best_span_score": 0.0,
+                "null_score": 0.0,
+                "null_score_diff": 0.0,
                 "qa_no_answer_probability": 1.0,
             }, None
 
-        candidates = []
-        for p in passages:
-            res = self.extract_answer(question, p.context)
-            candidates.append((res, p))
+        # Use subclass override if mocked in unit tests; otherwise run fast batched logits
+        if type(self).extract_answer is not QAReader.extract_answer:
+            preds = [dict(self.extract_answer(question, p.context)) for p in passages]
+        else:
+            preds = self.extract_batch([(question, p.context) for p in passages])
 
-        # Select candidate with highest qa_score
-        best_res, best_p = max(candidates, key=lambda cp: cp[0]["qa_score"])
+        candidates = []
+        for res, p in zip(preds, passages):
+            cand = dict(res)
+            cand["_passage"] = p
+            candidates.append(cand)
+
+        best_res = select_best_candidate(candidates)
+        best_p = best_res.pop("_passage", None)
         return best_res, best_p
 
 
@@ -385,10 +629,15 @@ class RAGAbstentionPipeline:
         else:
             raise ValueError(f"Unknown strategy '{strat}'. Use 'classifier', 'bm25_threshold', or 'always_answer'.")
 
-        raw_answer = qa_pred.get("answer", "")
-        # Also treat empty model answers as abstained if classifier accepted but span is empty
-        final_answer = raw_answer if (not abstain and raw_answer) else None
-        status = "ABSTAINED" if abstain or not final_answer else "ANSWERED"
+        raw_answer = str(qa_pred.get("answer", "") or "").strip()
+        if strat == "always_answer":
+            abstain = False
+            final_answer = raw_answer if raw_answer else None
+            status = "ANSWERED" if final_answer else "ABSTAINED"
+        else:
+            # Treat empty model answers as abstained if strategy accepted but no non-empty span exists
+            final_answer = raw_answer if (not abstain and raw_answer) else None
+            status = "ABSTAINED" if abstain or not final_answer else "ANSWERED"
 
         return RAGResult(
             question=question,
@@ -404,6 +653,7 @@ class RAGAbstentionPipeline:
             best_passage=asdict(best_p) if best_p else None,
             retrieved_passages=[asdict(p) for p in passages],
             features=feat_dict,
+            null_score_diff=float(qa_pred.get("null_score_diff", 0.0)),
         )
 
 
@@ -415,15 +665,16 @@ def create_pipeline(
 ) -> RAGAbstentionPipeline:
     """
     Convenience factory to instantiate a ready-to-use RAGAbstentionPipeline.
-    Defaults to loading passages from data/splits/test.csv if no corpus is specified.
+    Defaults to loading all unique passages from data/processed/passages_clean.csv
+    when available, falling back to data/splits/test.csv.
     """
     if corpus_source is None:
-        if DEFAULT_TEST_SPLIT.exists():
-            logger.info("Loading default corpus from %s", DEFAULT_TEST_SPLIT)
-            corpus_df = pd.read_csv(DEFAULT_TEST_SPLIT)
-        elif DEFAULT_PASSAGES_CLEAN.exists():
-            logger.info("Loading default corpus from %s", DEFAULT_PASSAGES_CLEAN)
+        if DEFAULT_PASSAGES_CLEAN.exists():
+            logger.info("Loading full passage corpus from %s", DEFAULT_PASSAGES_CLEAN)
             corpus_df = pd.read_csv(DEFAULT_PASSAGES_CLEAN)
+        elif DEFAULT_TEST_SPLIT.exists():
+            logger.info("Loading test split corpus from %s", DEFAULT_TEST_SPLIT)
+            corpus_df = pd.read_csv(DEFAULT_TEST_SPLIT)
         else:
             raise FileNotFoundError("Could not locate default corpus dataset in data/.")
     elif isinstance(corpus_source, (str, Path)):
