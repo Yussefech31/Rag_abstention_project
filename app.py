@@ -12,6 +12,7 @@ Supervisor: Prof. Anas Belcaid
 import os
 import sys
 from pathlib import Path
+from typing import Optional
 import time
 import pandas as pd
 import numpy as np
@@ -22,7 +23,13 @@ PROJECT_ROOT = Path(__file__).resolve().parent
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
-from src.pipeline import create_pipeline, RAGAbstentionPipeline, FEATURES
+from src.pipeline import (
+    create_pipeline,
+    RAGAbstentionPipeline,
+    FEATURES,
+    DEFAULT_PASSAGES_CLEAN,
+    DEFAULT_TEST_SPLIT,
+)
 
 # ── Page Configuration ────────────────────────────────────────────────────────
 st.set_page_config(
@@ -63,24 +70,25 @@ st.markdown(
 
 # ── Pipeline Caching ──────────────────────────────────────────────────────────
 @st.cache_resource(show_spinner="Loading BM25 index & RoBERTa QA reader...")
-def get_pipeline():
-    """Load and cache the RAGAbstentionPipeline."""
-    return create_pipeline()
+def get_pipeline(corpus_path_str: Optional[str] = None):
+    """Load and cache the RAGAbstentionPipeline for the selected corpus."""
+    corpus_arg = Path(corpus_path_str) if corpus_path_str else None
+    return create_pipeline(corpus_source=corpus_arg)
 
 
-# ── Curated Test Examples from 500-Example Split ──────────────────────────────
+# ── Curated Test Examples ─────────────────────────────────────────────────────
 PRESET_EXAMPLES = [
     {
         "label": "🟢 Answerable: Melbourne Airport",
-        "question": "What is another name for Melborne Airport?",
+        "question": "What is another name for Melbourne Airport?",
         "type": "Answerable",
-        "description": "Direct factual question with clear evidence in the indexed test split.",
+        "description": "Direct factual question supported by the Melbourne Wikipedia passage.",
     },
     {
         "label": "🟢 Answerable: Historic Partnership",
         "question": "When did the partnership between Jones and Appleton end?",
         "type": "Answerable",
-        "description": "Temporal extraction with clear text support in the passage.",
+        "description": "Temporal extraction with clear text support in the Department_store passage.",
     },
     {
         "label": "🟢 Answerable: DATANET 1 Network",
@@ -166,6 +174,24 @@ with st.sidebar:
     st.subheader("3. Retrieval Top-k")
     top_k = st.slider("Passages to retrieve (k):", min_value=1, max_value=10, value=5)
 
+    # Corpus Selection
+    st.subheader("4. Retrieval Corpus")
+    corpus_options = {}
+    if DEFAULT_PASSAGES_CLEAN.exists():
+        corpus_options["Full SQuAD 2.0 Corpus (20,239 passages)"] = str(DEFAULT_PASSAGES_CLEAN)
+    if DEFAULT_TEST_SPLIT.exists():
+        corpus_options["Held-out Test Split (98 passages)"] = str(DEFAULT_TEST_SPLIT)
+    if corpus_options:
+        selected_corpus_label = st.selectbox(
+            "Indexed passage collection:",
+            options=list(corpus_options.keys()),
+            index=0,
+            help="Use the full corpus for reliable retrieval across all topics, or restrict to the 98-passage test split.",
+        )
+        selected_corpus_path = corpus_options[selected_corpus_label]
+    else:
+        selected_corpus_path = None
+
     st.markdown("---")
     st.markdown("### 🎓 Academic Context")
     st.markdown(
@@ -193,7 +219,8 @@ st.markdown(
 
 # Load pipeline
 try:
-    pipeline = get_pipeline()
+    pipeline = get_pipeline(selected_corpus_path)
+    st.caption(f"📚 **Indexed Corpus:** `{len(pipeline.retriever.corpus):,}` unique passages")
 except Exception as e:
     st.error(f"Failed to load pipeline: {e}")
     st.stop()
@@ -322,8 +349,8 @@ if submit_button:
                             "Second highest BM25 score" if k == "second_bm25_score" else
                             "Score margin (top - second)" if k == "bm25_score_gap" else
                             "Mean BM25 score across top-k" if k == "mean_topk_bm25" else
-                            "RoBERTa confidence on best span" if k == "qa_score" else
-                            "RoBERTa probability of impossible answer" if k == "qa_no_answer_probability" else
+                            "RoBERTa confidence on best selected span" if k == "qa_score" else
+                            "No-answer probability (pipeline value if provided, else 1 - qa_score when answer is empty, or 0.0 when non-empty)" if k == "qa_no_answer_probability" else
                             "Word count of predicted span" if k == "predicted_answer_length" else
                             "Indicator whether predicted span is non-empty" if k == "answer_nonempty" else
                             "Word count of question" if k == "question_length" else
@@ -336,12 +363,16 @@ if submit_button:
 
             col_table, col_chart = st.columns([1.3, 1.7], gap="medium")
             with col_table:
-                st.dataframe(feat_df[["Feature Name", "Value", "Category"]], use_container_width=True, hide_index=True)
+                st.dataframe(
+                    feat_df[["Feature Name", "Value", "Category", "Description"]],
+                    use_container_width=True,
+                    hide_index=True,
+                )
 
             with col_chart:
                 st.markdown("##### Model Probability Signals")
                 prob_chart_data = pd.DataFrame({
-                    "Signal": ["RoBERTa QA Score", "RoBERTa No-Answer Prob", "LogReg P(Answerable)"],
+                    "Signal": ["RoBERTa QA Score", "Derived No-Answer Prob", "LogReg P(Answerable)"],
                     "Probability": [
                         feat_dict.get("qa_score", 0.0),
                         feat_dict.get("qa_no_answer_probability", 0.0),
