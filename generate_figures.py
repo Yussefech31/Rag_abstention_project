@@ -162,30 +162,41 @@ except Exception as e:
 # ══════════════════════════════════════════════════════════════════════════════
 print("\n[fig5] Threshold selection …")
 try:
+    import json
     thdf = pd.read_csv(os.path.join(RES, "classifier_validation_thresholds.csv"))
-
-    # Best threshold = max F1
-    best_idx = thdf["f1"].idxmax()
-    best_thr = thdf.loc[best_idx, "threshold"]
-    best_f1  = thdf.loc[best_idx, "f1"]
+    op_path = os.path.join(RES, "selected_operating_point.json")
+    if os.path.exists(op_path):
+        with open(op_path, encoding="utf-8") as f:
+            op_meta = json.load(f)
+        best_thr = float(op_meta["classifier_threshold"])
+        best_idx = (thdf["threshold"] - best_thr).abs().idxmin()
+        best_f1  = float(thdf.loc[best_idx, "f1"])
+        sel_label = f"Selected threshold = {best_thr:.3f}\n(FAR <= {op_meta['target_far']:.2f}, F1 = {best_f1:.3f})"
+    else:
+        best_idx = thdf["f1"].idxmax()
+        best_thr = float(thdf.loc[best_idx, "threshold"])
+        best_f1  = float(thdf.loc[best_idx, "f1"])
+        sel_label = f"Selected threshold = {best_thr:.2f}\n(F1 = {best_f1:.3f})"
 
     fig, ax = plt.subplots(figsize=FIG_SIZE)
     ax.plot(thdf["threshold"], thdf["precision"], color="#2563EB", linewidth=2, marker="o",
-            markersize=3, label="Precision")
+            markersize=2.5, label="Precision")
     ax.plot(thdf["threshold"], thdf["recall"],    color="#DC2626", linewidth=2, marker="s",
-            markersize=3, label="Recall")
+            markersize=2.5, label="Recall")
     ax.plot(thdf["threshold"], thdf["f1"],        color="#059669", linewidth=2.5, marker="^",
-            markersize=4, label="F1-score")
+            markersize=3, label="F1-score")
+    if "false_answer_rate" in thdf.columns:
+        ax.plot(thdf["threshold"], thdf["false_answer_rate"], color="#D97706", linewidth=2,
+                linestyle=":", label="False-Answer Rate (FAR)")
 
-    ax.axvline(best_thr, color="#6B7280", linestyle="--", linewidth=1.8,
-               label=f"Selected threshold = {best_thr:.2f}\n(F1 = {best_f1:.3f})")
+    ax.axvline(best_thr, color="#374151", linestyle="--", linewidth=1.8, label=sel_label)
     ax.scatter([best_thr], [best_f1], color="#059669", s=100, zorder=5)
 
     ax.set_xlabel("Answerability Probability Threshold", fontsize=13)
     ax.set_ylabel("Score", fontsize=13)
     ax.set_ylim(0, 1.05)
     ax.set_title("Figure 5: Threshold Selection on Validation Data", fontsize=14, fontweight="bold")
-    ax.legend(fontsize=10, loc="best")
+    ax.legend(fontsize=9.5, loc="best")
     plt.tight_layout()
     savefig("fig5_threshold_selection.png")
 except Exception as e:
@@ -389,6 +400,51 @@ try:
     savefig("fig9_error_analysis.png")
 except Exception as e:
     skip("fig9_error_analysis.png", str(e))
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# Figure 10 — Risk-Coverage Curves Across Models (Test Set)
+# ══════════════════════════════════════════════════════════════════════════════
+print("\n[fig10] Risk-coverage curves …")
+try:
+    rc_df = pd.read_csv(os.path.join(RES, "risk_coverage_curves.csv"))
+    p4_df = pd.read_csv(os.path.join(RES, "phase4_model_test_comparison.csv")).set_index("model")
+
+    fig, axes = plt.subplots(1, 2, figsize=(13, 5.5))
+    models_to_plot = [
+        ("Null-Score Diff (1 feat)", "#059669", "-"),
+        ("Logistic Regression (14 extended)", "#2563EB", "--"),
+        ("Gradient Boosting (14 extended)", "#7C3AED", "-."),
+        ("BM25 Score", "#6B7280", ":"),
+    ]
+    for m_name, color, ls in models_to_plot:
+        sub = rc_df[rc_df["model"] == m_name].sort_values("coverage")
+        if sub.empty:
+            continue
+        aurc_g = f" (AURC={p4_df.loc[m_name, 'test_aurc_gating']:.3f})" if m_name in p4_df.index else ""
+        aurc_q = f" (AURC={p4_df.loc[m_name, 'test_aurc_qa']:.3f})" if m_name in p4_df.index else ""
+        axes[0].plot(sub["coverage"], sub["gating_risk"], color=color, linestyle=ls, linewidth=2.2, label=f"{m_name}{aurc_g}")
+        axes[1].plot(sub["coverage"], sub["qa_risk"], color=color, linestyle=ls, linewidth=2.2, label=f"{m_name}{aurc_q}")
+
+    axes[0].set_title("Gating Risk (1 - Precision) vs. Coverage", fontsize=12, fontweight="bold")
+    axes[0].set_xlabel("Coverage", fontsize=11)
+    axes[0].set_ylabel("Risk (1 - Precision)", fontsize=11)
+    axes[0].set_xlim(0.05, 1.02)
+    axes[0].set_ylim(0.0, 0.65)
+    axes[0].legend(fontsize=8.5, loc="best")
+
+    axes[1].set_title("End-to-End QA Risk (1 - Accepted EM) vs. Coverage", fontsize=12, fontweight="bold")
+    axes[1].set_xlabel("Coverage", fontsize=11)
+    axes[1].set_ylabel("Risk (1 - Accepted Exact Match)", fontsize=11)
+    axes[1].set_xlim(0.05, 1.02)
+    axes[1].set_ylim(0.0, 0.75)
+    axes[1].legend(fontsize=8.5, loc="best")
+
+    fig.suptitle("Figure 10: Selective Risk-Coverage Trade-Offs (Held-Out Test Set)", fontsize=14, fontweight="bold")
+    plt.tight_layout()
+    savefig("fig10_risk_coverage.png")
+except Exception as e:
+    skip("fig10_risk_coverage.png", str(e))
 
 
 # ══════════════════════════════════════════════════════════════════════════════

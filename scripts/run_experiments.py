@@ -1,18 +1,17 @@
 """
 scripts/run_experiments.py
-End-to-End Experiment Runner for RAG Abstention Study (Phase 3 Design).
+End-to-End Experiment Runner for RAG Abstention Study (Phases 1-4).
 
 Implements:
 1. SQuAD 2.0 dev-v2.0 Only Article-Level Splitting (zero overlap with train-v2.0 used to train deepset/roberta-base-squad2)
 2. Full-Source BM25Okapi Indexing (all 1,204 dev-v2.0 passages) & Retrieval Recall@1 / Recall@5 Diagnostics
 3. Cached Batched Logit-Based RoBERTa QA Inference (deepset/roberta-base-squad2, sliding window, real null/span scores)
-4. 11 Inference-Available Predictive Features (including null_score_diff; source_passage_retrieved strictly excluded)
-5. Model Training (LogisticRegression, class_weight='balanced') & Validation-Only Threshold Tuning
-6. Held-Out Test Evaluation separating:
-   - Retrieval Recall@1 and Recall@5
-   - Dataset-level Answerability (is_answerable)
-   - System-level Answerability (is_answerable & source_passage_retrieved)
-   - End-to-End Answer Correctness (Exact Match & Token F1)
+4. 14 Inference-Available Features (11 base + span_score_margin, passage_answer_agreement, question_passage_overlap;
+   source_passage_retrieved strictly excluded from X)
+5. Validation-Only Model Comparison (null_score_diff alone vs LogisticRegression vs GradientBoosting, 11 vs 14 feats)
+   & Threshold Selection for an explicit low-FAR goal (max coverage with validation FAR <= 0.15)
+6. Held-Out Test Evaluation separating Retrieval, Dataset/System Answerability, End-to-End EM/F1,
+   AUROC/AUPRC, Risk-Coverage Curves (AURC), and 2,000-resample Bootstrap 95% Confidence Intervals.
 """
 
 import argparse
@@ -32,9 +31,12 @@ for p in (str(SCRIPT_DIR), str(PROJECT_ROOT)):
 
 from prepare_data import ensure_processed_data
 from src.pipeline import (
+    BASE_FEATURES,
     FEATURES as PREDICTIVE_FEATURES,
     tokenize,
     token_set,
+    normalize_answer,
+    compute_candidate_aggregate_features,
     QAReader,
     select_best_candidate,
 )
@@ -44,17 +46,20 @@ import pandas as pd
 import torch
 from sklearn.model_selection import GroupShuffleSplit
 from sklearn.pipeline import Pipeline
+from sklearn.compose import ColumnTransformer
 from sklearn.impute import SimpleImputer
 from sklearn.preprocessing import StandardScaler
 from sklearn.linear_model import LogisticRegression
+from sklearn.ensemble import GradientBoostingClassifier
 from sklearn.metrics import (
     precision_recall_fscore_support,
     accuracy_score,
     confusion_matrix,
+    roc_auc_score,
+    average_precision_score,
 )
 import joblib
 from rank_bm25 import BM25Okapi
-import re
 
 # ── Paths ──────────────────────────────────────────────────────────────────────
 ROOT = PROJECT_ROOT
@@ -69,22 +74,14 @@ for d in [SPLITS_DIR, RESULTS_DIR, CACHE_DIR, MODELS_DIR]:
     d.mkdir(parents=True, exist_ok=True)
 
 SEED = 42
+TARGET_FAR = 0.15
+N_BOOTSTRAP = 2000
+
 DEFAULT_TARGET_COUNTS = {
     "train": (450, 450),       # 900 dev examples (50% answerable, 50% unanswerable)
     "validation": (150, 150),  # 300 dev examples
     "test": (150, 150),        # 300 dev examples
 }
-
-ARTICLES = {"a", "an", "the"}
-PUNCT = re.compile(r"[^\w\s]")
-
-
-def normalize_answer(s: str) -> str:
-    """Standard SQuAD answer normalization."""
-    s = str(s).lower()
-    s = PUNCT.sub(" ", s)
-    tokens = [t for t in s.split() if t not in ARTICLES]
-    return " ".join(tokens)
 
 
 def exact_match(pred: str, gold: str) -> int:
@@ -137,7 +134,6 @@ def step1_split_dataset(use_all_dev: bool = False):
         f"{df['article_title'].nunique()} articles and {df['paragraph_id'].nunique():,} passages."
     )
 
-    # Hold out 20% of dev articles for test; 25% of remainder (=20% overall) for validation
     gss_test = GroupShuffleSplit(n_splits=1, test_size=0.20, random_state=SEED)
     dev_idx, test_idx = next(gss_test.split(df, groups=df["article_title"]))
     dev_pool = df.iloc[dev_idx].copy()
@@ -175,7 +171,6 @@ def step1_split_dataset(use_all_dev: bool = False):
             f"Articles: {splits[name].article_title.nunique():2d}"
         )
 
-    # Verify strict zero article leakage
     train_arts = set(splits["train"].article_title)
     val_arts = set(splits["validation"].article_title)
     test_arts = set(splits["test"].article_title)
@@ -211,7 +206,6 @@ def step1_split_dataset(use_all_dev: bool = False):
             for row in part.to_dict(orient="records"):
                 f.write(json.dumps(row, ensure_ascii=False) + "\n")
 
-    # Full dev-v2.0 passage corpus (all 1,204 paragraphs of dev-v2.0)
     dev_corpus = (
         df[["paragraph_id", "article_title", "context"]]
         .drop_duplicates("paragraph_id")
@@ -329,7 +323,6 @@ def step3_qa_inference(splits, dev_corpus: pd.DataFrame, top_k: int = 5):
         print(f"Processing QA inference on {name} split ({len(df)} questions)...")
         ret_df = pd.read_csv(RESULTS_DIR / f"{name}_retrieval_features.csv").set_index("question_id")
 
-        # Determine which (question_id, pid) pairs are missing from cache
         missing_pairs = []
         missing_keys = []
         seen_keys = set(qa_cache.keys())
@@ -345,7 +338,7 @@ def step3_qa_inference(splits, dev_corpus: pd.DataFrame, top_k: int = 5):
         if missing_pairs:
             print(f"  [{name}] Running batched logit inference for {len(missing_pairs):,} uncached pairs...")
             t0 = time.time()
-            chunk_size = 125  # 25 questions x 5 passages per flush
+            chunk_size = 125
             with cache_path.open("a", encoding="utf-8") as cf:
                 for start in range(0, len(missing_pairs), chunk_size):
                     end = min(start + chunk_size, len(missing_pairs))
@@ -364,13 +357,10 @@ def step3_qa_inference(splits, dev_corpus: pd.DataFrame, top_k: int = 5):
                         qa_cache[(qid, pid)] = rec
                         cf.write(json.dumps(rec, ensure_ascii=False) + "\n")
                     cf.flush()
-                    print(
-                        f"  [{name}] {end}/{len(missing_pairs)} pairs cached ({time.time() - t0:.1f}s)"
-                    )
+                    print(f"  [{name}] {end}/{len(missing_pairs)} pairs cached ({time.time() - t0:.1f}s)")
         else:
             print(f"  [{name}] All pairs hit cache! 0 model forward passes needed.")
 
-        # Assemble best prediction & save per-question candidate lists
         outputs = []
         cand_path = RESULTS_DIR / f"{name}_qa_candidates.jsonl"
         with cand_path.open("w", encoding="utf-8") as cand_f:
@@ -413,13 +403,93 @@ def step3_qa_inference(splits, dev_corpus: pd.DataFrame, top_k: int = 5):
 
 
 # ══════════════════════════════════════════════════════════════════════════════
-# Step 4: Feature Assembly & Classifier Training (11 Features)
+# Step 4: 14-Feature Assembly, Validation Model Comparison & FAR-Constrained Tuning
 # ══════════════════════════════════════════════════════════════════════════════
-def step4_feature_assembly_and_training(splits):
+def _build_model_candidates() -> dict:
+    """Construct candidate classifier pipelines all accepting DataFrames with PREDICTIVE_FEATURES."""
+    idx_map = {feat: i for i, feat in enumerate(PREDICTIVE_FEATURES)}
+    null_idx = [idx_map["null_score_diff"]]
+    base_idx = [idx_map[f] for f in BASE_FEATURES]
+    ext_idx = list(range(len(PREDICTIVE_FEATURES)))
+
+    return {
+        "Null-Score Diff (1 feat)": Pipeline([
+            ("imputer", SimpleImputer(strategy="median")),
+            ("select", ColumnTransformer([("keep", "passthrough", null_idx)])),
+            ("scaler", StandardScaler()),
+            ("model", LogisticRegression(max_iter=2000, class_weight="balanced", random_state=SEED)),
+        ]),
+        "Logistic Regression (11 base)": Pipeline([
+            ("imputer", SimpleImputer(strategy="median")),
+            ("select", ColumnTransformer([("keep", "passthrough", base_idx)])),
+            ("scaler", StandardScaler()),
+            ("model", LogisticRegression(max_iter=2000, class_weight="balanced", random_state=SEED)),
+        ]),
+        "Logistic Regression (14 extended)": Pipeline([
+            ("imputer", SimpleImputer(strategy="median")),
+            ("select", ColumnTransformer([("keep", "passthrough", ext_idx)])),
+            ("scaler", StandardScaler()),
+            ("model", LogisticRegression(max_iter=2000, class_weight="balanced", random_state=SEED)),
+        ]),
+        "Gradient Boosting (11 base)": Pipeline([
+            ("imputer", SimpleImputer(strategy="median")),
+            ("select", ColumnTransformer([("keep", "passthrough", base_idx)])),
+            ("model", GradientBoostingClassifier(n_estimators=100, max_depth=2, learning_rate=0.05, random_state=SEED)),
+        ]),
+        "Gradient Boosting (14 extended)": Pipeline([
+            ("imputer", SimpleImputer(strategy="median")),
+            ("select", ColumnTransformer([("keep", "passthrough", ext_idx)])),
+            ("model", GradientBoostingClassifier(n_estimators=100, max_depth=2, learning_rate=0.05, random_state=SEED)),
+        ]),
+    }
+
+
+def _sweep_thresholds(y_true: np.ndarray, probs: np.ndarray, target_far: float = TARGET_FAR) -> tuple[pd.DataFrame, dict, dict]:
+    """Sweep probability thresholds strictly on validation probabilities."""
+    grid = np.linspace(0.05, 0.95, 181)
+    rows = []
+    for t in grid:
+        pred = probs >= t
+        p, r, f1, _ = precision_recall_fscore_support(y_true, pred, average="binary", zero_division=0)
+        acc = accuracy_score(y_true, pred)
+        cov = float(pred.mean())
+        far = float(pred[y_true == 0].mean()) if (y_true == 0).any() else 0.0
+        fabr = float((~pred[y_true == 1]).mean()) if (y_true == 1).any() else 0.0
+        rows.append({
+            "threshold": float(t),
+            "precision": float(p),
+            "recall": float(r),
+            "f1": float(f1),
+            "accuracy": float(acc),
+            "coverage": cov,
+            "false_answer_rate": far,
+            "false_abstention_rate": fabr,
+        })
+    sweep_df = pd.DataFrame(rows)
+    max_f1_row = sweep_df.loc[sweep_df["f1"].idxmax()].to_dict()
+
+    feasible = sweep_df[sweep_df["false_answer_rate"] <= target_far]
+    if len(feasible) > 0:
+        best_far_row = (
+            feasible.sort_values(
+                by=["coverage", "f1", "precision", "threshold"],
+                ascending=[False, False, False, True],
+            )
+            .iloc[0]
+            .to_dict()
+        )
+    else:
+        best_far_row = sweep_df.sort_values(by=["false_answer_rate", "coverage"], ascending=[True, False]).iloc[0].to_dict()
+
+    return sweep_df, best_far_row, max_f1_row
+
+
+def step4_feature_assembly_and_training(splits, dev_corpus: pd.DataFrame):
     print("\n" + "=" * 70)
-    print(f"STEP 4: Assemble {len(PREDICTIVE_FEATURES)} Features and Train Classifier")
+    print(f"STEP 4: Assemble {len(PREDICTIVE_FEATURES)} Features & Validation Model Selection (Goal: Max Coverage @ FAR <= {TARGET_FAR:.2f})")
     print("=" * 70)
 
+    corpus_idx = dev_corpus.set_index("paragraph_id")
     data = {}
     for name in ["train", "validation", "test"]:
         q_df = splits[name].copy()
@@ -428,86 +498,151 @@ def step4_feature_assembly_and_training(splits):
 
         overlap_r = [c for c in r_df.columns if c in q_df.columns and c != "question_id"]
         overlap_a = [c for c in a_df.columns if c in q_df.columns and c != "question_id"]
-        r_df = r_df.drop(columns=overlap_r)
-        a_df = a_df.drop(columns=overlap_a)
+        merged = q_df.merge(r_df.drop(columns=overlap_r), on="question_id").merge(a_df.drop(columns=overlap_a), on="question_id")
 
-        merged = q_df.merge(r_df, on="question_id").merge(a_df, on="question_id")
-
-        # Compute query & answer length features
         merged["question_length"] = merged["question"].fillna("").str.split().str.len().astype(float)
         merged["predicted_answer_length"] = merged["predicted_answer"].fillna("").str.split().str.len().astype(float)
         merged["question_token_count"] = merged["question"].map(lambda q: float(len(token_set(q))))
         merged["answer_nonempty"] = (merged["predicted_answer"].fillna("").str.strip() != "").astype(float)
-        # Clarified system-level answerability: gold answerable AND gold passage retrieved in top-k
         merged["system_answerable"] = merged["is_answerable"].astype(bool) & (
             merged["source_passage_retrieved"].astype(int) == 1
         )
 
+        # Load candidate lists to compute shared extended inference features
+        cands_map = {}
+        with (RESULTS_DIR / f"{name}_qa_candidates.jsonl").open("r", encoding="utf-8") as cf:
+            for line in cf:
+                rec = json.loads(line)
+                cands_map[rec["question_id"]] = rec["candidates"]
+
+        margins, agreements, overlaps = [], [], []
+        for row in merged.itertuples(index=False):
+            cands = cands_map.get(row.question_id, [])
+            pid = row.selected_passage_id
+            ctx = corpus_idx.loc[pid, "context"] if pd.notna(pid) and pid in corpus_idx.index else ""
+            agg = compute_candidate_aggregate_features(
+                question=row.question,
+                best_answer=row.predicted_answer,
+                candidate_preds=cands,
+                selected_context=ctx,
+            )
+            margins.append(agg["span_score_margin"])
+            agreements.append(agg["passage_answer_agreement"])
+            overlaps.append(agg["question_passage_overlap"])
+
+        merged["span_score_margin"] = margins
+        merged["passage_answer_agreement"] = agreements
+        merged["question_passage_overlap"] = overlaps
         data[name] = merged
 
     X_train = data["train"][PREDICTIVE_FEATURES]
-    y_train = data["train"]["is_answerable"].astype(int)
-
-    print("Training Logistic Regression pipeline on", len(X_train), "dev-v2.0 examples...")
-    print(f"Predictive features ({len(PREDICTIVE_FEATURES)}):", PREDICTIVE_FEATURES)
-
-    classifier_pipeline = Pipeline([
-        ("imputer", SimpleImputer(strategy="median")),
-        ("scaler", StandardScaler()),
-        ("model", LogisticRegression(
-            max_iter=2000,
-            class_weight="balanced",
-            random_state=SEED,
-        )),
-    ])
-    classifier_pipeline.fit(X_train, y_train)
-
-    joblib.dump(classifier_pipeline, MODELS_DIR / "answerability_logreg.joblib")
-    print(f"✓ Model trained and saved to {MODELS_DIR / 'answerability_logreg.joblib'}.")
-
-    # Validation: Tune Decision Threshold on validation ONLY
+    y_train = data["train"]["is_answerable"].astype(int).to_numpy()
     X_val = data["validation"][PREDICTIVE_FEATURES]
-    y_val = data["validation"]["is_answerable"].astype(int)
-    val_probs = classifier_pipeline.predict_proba(X_val)[:, 1]
+    y_val = data["validation"]["is_answerable"].astype(int).to_numpy()
 
-    threshold_grid = np.linspace(0.05, 0.95, 91)
-    t_rows = []
-    for t in threshold_grid:
-        pred = (val_probs >= t).astype(int)
-        p, r, f1, _ = precision_recall_fscore_support(y_val, pred, average="binary", zero_division=0)
-        acc = accuracy_score(y_val, pred)
-        t_rows.append({"threshold": float(t), "precision": p, "recall": r, "f1": f1, "accuracy": acc})
+    candidates = _build_model_candidates()
+    trained_models = {}
+    val_summary_rows = []
+    val_sweeps = {}
+    selected_thresholds = {}
 
-    val_thresholds_df = pd.DataFrame(t_rows)
-    best_row = val_thresholds_df.loc[val_thresholds_df["f1"].idxmax()]
-    best_classifier_thresh = float(best_row["threshold"])
-    val_thresholds_df.to_csv(RESULTS_DIR / "classifier_validation_thresholds.csv", index=False)
-    print(f"✓ Best Validation Classifier Threshold: tau = {best_classifier_thresh:.2f} (F1: {best_row['f1']:.4f})")
+    for model_name, clf in candidates.items():
+        clf.fit(X_train, y_train)
+        val_probs = clf.predict_proba(X_val)[:, 1]
+        val_auroc = float(roc_auc_score(y_val, val_probs))
+        val_auprc = float(average_precision_score(y_val, val_probs))
+        sweep_df, far_op, f1_op = _sweep_thresholds(y_val, val_probs, target_far=TARGET_FAR)
 
-    # Tune BM25 threshold on validation ONLY
+        trained_models[model_name] = clf
+        val_sweeps[model_name] = sweep_df
+        selected_thresholds[model_name] = float(far_op["threshold"])
+
+        val_summary_rows.append({
+            "model": model_name,
+            "val_auroc": val_auroc,
+            "val_auprc": val_auprc,
+            "selected_tau_far_goal": float(far_op["threshold"]),
+            "val_cov_at_far_goal": float(far_op["coverage"]),
+            "val_prec_at_far_goal": float(far_op["precision"]),
+            "val_rec_at_far_goal": float(far_op["recall"]),
+            "val_f1_at_far_goal": float(far_op["f1"]),
+            "val_far_at_far_goal": float(far_op["false_answer_rate"]),
+            "val_fabr_at_far_goal": float(far_op["false_abstention_rate"]),
+            "max_f1_tau": float(f1_op["threshold"]),
+            "max_f1": float(f1_op["f1"]),
+            "max_f1_far": float(f1_op["false_answer_rate"]),
+            "max_f1_cov": float(f1_op["coverage"]),
+        })
+
+    val_comp_df = pd.DataFrame(val_summary_rows).sort_values(
+        by=["val_cov_at_far_goal", "val_auroc", "val_auprc"],
+        ascending=[False, False, False],
+    ).reset_index(drop=True)
+    val_comp_df.to_csv(RESULTS_DIR / "validation_model_comparison.csv", index=False)
+
+    print("\nVALIDATION MODEL COMPARISON (N=300, strictly unseen during training):")
+    print(
+        val_comp_df[
+            ["model", "val_auroc", "val_auprc", "selected_tau_far_goal", "val_cov_at_far_goal", "val_prec_at_far_goal", "val_f1_at_far_goal", "val_far_at_far_goal", "max_f1"]
+        ].to_string(index=False)
+    )
+
+    best_model_name = str(val_comp_df.iloc[0]["model"])
+    best_model = trained_models[best_model_name]
+    best_classifier_thresh = float(val_comp_df.iloc[0]["selected_tau_far_goal"])
+    val_sweeps[best_model_name].to_csv(RESULTS_DIR / "classifier_validation_thresholds.csv", index=False)
+
+    joblib.dump(best_model, MODELS_DIR / "answerability_logreg.joblib")
+    print(
+        f"\n✓ Selected validation winner: '{best_model_name}' | "
+        f"tau = {best_classifier_thresh:.3f} (Val Cov={val_comp_df.iloc[0]['val_cov_at_far_goal']:.3f}, "
+        f"Val FAR={val_comp_df.iloc[0]['val_far_at_far_goal']:.3f}, Val AUROC={val_comp_df.iloc[0]['val_auroc']:.4f})"
+    )
+    print(f"✓ Saved model artifact to {MODELS_DIR / 'answerability_logreg.joblib'}.")
+
+    # Tune BM25 threshold on validation (compare Max F1 and FAR<=0.15; keep validation Max-F1 as standard heuristic)
     bm25_val_scores = data["validation"]["top_bm25_score"].to_numpy()
     bm25_cands = np.unique(np.quantile(bm25_val_scores, np.linspace(0.0, 1.0, 101)))
     b_rows = []
     for bt in bm25_cands:
-        b_pred = (bm25_val_scores >= bt).astype(int)
+        b_pred = bm25_val_scores >= bt
         p, r, f1, _ = precision_recall_fscore_support(y_val, b_pred, average="binary", zero_division=0)
-        b_rows.append({"threshold": float(bt), "precision": p, "recall": r, "f1": f1})
-    bm25_th_df = pd.DataFrame(b_rows).sort_values("f1", ascending=False)
-    best_bm25_thresh = float(bm25_th_df.iloc[0]["threshold"])
-    print(f"✓ Best Validation BM25 Threshold: tau = {best_bm25_thresh:.2f}")
+        cov = float(b_pred.mean())
+        far = float(b_pred[y_val == 0].mean())
+        b_rows.append({"threshold": float(bt), "precision": float(p), "recall": float(r), "f1": float(f1), "coverage": cov, "far": far})
+    bm25_th_df = pd.DataFrame(b_rows)
+    best_bm25_thresh = float(bm25_th_df.sort_values("f1", ascending=False).iloc[0]["threshold"])
+    print(f"✓ Best Validation BM25 Threshold (Max F1): tau_bm25 = {best_bm25_thresh:.2f}")
 
-    # Save validation decisions
+    # Also save operating point summary
+    op_meta = {
+        "target_far": TARGET_FAR,
+        "goal": f"Maximize coverage on validation subject to False-Answer Rate <= {TARGET_FAR:.2f}",
+        "selected_model": best_model_name,
+        "classifier_threshold": round(best_classifier_thresh, 4),
+        "bm25_threshold": round(best_bm25_thresh, 4),
+        "validation_auroc": float(val_comp_df.iloc[0]["val_auroc"]),
+        "validation_auprc": float(val_comp_df.iloc[0]["val_auprc"]),
+        "validation_coverage": float(val_comp_df.iloc[0]["val_cov_at_far_goal"]),
+        "validation_f1": float(val_comp_df.iloc[0]["val_f1_at_far_goal"]),
+        "validation_far": float(val_comp_df.iloc[0]["val_far_at_far_goal"]),
+        "predictive_features_count": len(PREDICTIVE_FEATURES),
+        "predictive_features": PREDICTIVE_FEATURES,
+    }
+    with (RESULTS_DIR / "selected_operating_point.json").open("w", encoding="utf-8") as f:
+        json.dump(op_meta, f, indent=2)
+
     pd.DataFrame({
         "question_id": data["validation"]["question_id"],
         "always_answer": True,
         "bm25_threshold_answer": (data["validation"]["top_bm25_score"] >= best_bm25_thresh),
     }).to_csv(RESULTS_DIR / "validation_threshold_decisions.csv", index=False)
 
-    return data, classifier_pipeline, best_classifier_thresh, best_bm25_thresh
+    return data, trained_models, selected_thresholds, best_model_name, best_classifier_thresh, best_bm25_thresh
 
 
 # ══════════════════════════════════════════════════════════════════════════════
-# Step 5: Held-Out Test Evaluation (Answerability, System Answerability, Correctness)
+# Step 5: Held-Out Test Evaluation, Risk-Coverage Curves & Bootstrap 95% CIs
 # ══════════════════════════════════════════════════════════════════════════════
 def _compute_binary_gating_metrics(y_true_bool: np.ndarray, dec: np.ndarray) -> dict:
     p, r, f1, _ = precision_recall_fscore_support(y_true_bool, dec, average="binary", zero_division=0)
@@ -533,21 +668,97 @@ def _compute_binary_gating_metrics(y_true_bool: np.ndarray, dec: np.ndarray) -> 
     }
 
 
-def step5_evaluate_test(data, classifier, clf_threshold, bm25_threshold):
+def _end_to_end_correctness(y_true_bool: np.ndarray, dec: np.ndarray, em_arr: np.ndarray, f1_arr: np.ndarray) -> tuple[float, float, float, float]:
+    overall_em = np.where(y_true_bool, np.where(dec, em_arr, 0.0), np.where(~dec, 1.0, 0.0))
+    overall_f1 = np.where(y_true_bool, np.where(dec, f1_arr, 0.0), np.where(~dec, 1.0, 0.0))
+    n_acc = int(dec.sum())
+    if n_acc > 0:
+        acc_em = float((em_arr[dec & y_true_bool]).sum() / n_acc)
+        acc_f1 = float((f1_arr[dec & y_true_bool]).sum() / n_acc)
+    else:
+        acc_em, acc_f1 = 0.0, 0.0
+    return acc_em, acc_f1, float(overall_em.mean()), float(overall_f1.mean())
+
+
+def _bootstrap_ci(
+    y_true_bool: np.ndarray,
+    dec: np.ndarray,
+    probs: np.ndarray,
+    em_arr: np.ndarray,
+    f1_arr: np.ndarray,
+    n_boot: int = N_BOOTSTRAP,
+    seed: int = SEED,
+) -> dict:
+    rng = np.random.default_rng(seed)
+    n = len(y_true_bool)
+    stats = {
+        k: []
+        for k in [
+            "precision", "recall", "f1", "accuracy", "coverage",
+            "false_answer_rate", "false_abstention_rate",
+            "accepted_exact_match", "overall_exact_match", "overall_token_f1", "auroc",
+        ]
+    }
+    for _ in range(n_boot):
+        idx = rng.integers(0, n, size=n)
+        yt = y_true_bool[idx]
+        dc = dec[idx]
+        pr = probs[idx]
+        em = em_arr[idx]
+        tf = f1_arr[idx]
+        if yt.sum() == 0 or (~yt).sum() == 0:
+            continue
+        gm = _compute_binary_gating_metrics(yt, dc)
+        acc_em, _, ov_em, ov_f1 = _end_to_end_correctness(yt, dc, em, tf)
+        stats["precision"].append(gm["precision"])
+        stats["recall"].append(gm["recall"])
+        stats["f1"].append(gm["f1"])
+        stats["accuracy"].append(gm["accuracy"])
+        stats["coverage"].append(gm["coverage"])
+        stats["false_answer_rate"].append(gm["false_answer_rate"])
+        stats["false_abstention_rate"].append(gm["false_abstention_rate"])
+        stats["accepted_exact_match"].append(acc_em)
+        stats["overall_exact_match"].append(ov_em)
+        stats["overall_token_f1"].append(ov_f1)
+        stats["auroc"].append(float(roc_auc_score(yt, pr)))
+
+    ci_out = {}
+    for k, vals in stats.items():
+        arr = np.asarray(vals, dtype=float)
+        ci_out[k] = (
+            float(np.percentile(arr, 2.5)),
+            float(np.percentile(arr, 97.5)),
+        )
+    return ci_out
+
+
+def step5_evaluate_test(data, trained_models, selected_thresholds, best_model_name, clf_threshold, bm25_threshold):
     print("\n" + "=" * 70)
-    print("STEP 5: Held-Out Test Set Evaluation")
+    print("STEP 5: Frozen Held-Out Test Evaluation + Risk-Coverage + Bootstrap 95% CIs")
     print("=" * 70)
 
     test = data["test"].copy()
     X_test = test[PREDICTIVE_FEATURES]
     y_test_bool = test["is_answerable"].astype(bool).to_numpy()
     y_sys_bool = test["system_answerable"].astype(bool).to_numpy()
-
-    test_probs = classifier.predict_proba(X_test)[:, 1]
     has_nonempty = (test["predicted_answer"].fillna("").str.strip() != "").to_numpy()
 
+    test["exact_match"] = test.apply(
+        lambda r: best_reference_score(r["predicted_answer"], r["answers"], exact_match) if r["is_answerable"] else 0.0,
+        axis=1,
+    )
+    test["token_f1"] = test.apply(
+        lambda r: best_reference_score(r["predicted_answer"], r["answers"], token_f1) if r["is_answerable"] else 0.0,
+        axis=1,
+    )
+    em_arr = test["exact_match"].to_numpy(dtype=float)
+    f1_arr = test["token_f1"].to_numpy(dtype=float)
+
+    best_clf = trained_models[best_model_name]
+    test_probs = best_clf.predict_proba(X_test)[:, 1]
     clf_decisions = (test_probs >= clf_threshold) & has_nonempty
-    bm25_decisions = (test["top_bm25_score"].to_numpy() >= bm25_threshold) & has_nonempty
+    bm25_scores = test["top_bm25_score"].to_numpy(dtype=float)
+    bm25_decisions = (bm25_scores >= bm25_threshold) & has_nonempty
     always_decisions = has_nonempty
 
     pd.DataFrame({
@@ -562,21 +773,12 @@ def step5_evaluate_test(data, classifier, clf_threshold, bm25_threshold):
         "bm25_threshold_answer": bm25_decisions,
     }).to_csv(RESULTS_DIR / "test_threshold_decisions.csv", index=False)
 
+    # 1. Standard 3-Strategy Comparison (using the selected low-FAR classifier as "Answerability classifier")
     strategies = {
-        "Always answer": always_decisions,
-        "BM25 threshold": bm25_decisions,
-        "Answerability classifier": clf_decisions,
+        "Always answer": (always_decisions, np.ones(len(test))),
+        "BM25 threshold": (bm25_decisions, bm25_scores),
+        "Answerability classifier": (clf_decisions, test_probs),
     }
-
-    # Precompute Exact Match & Token F1 against gold references
-    test["exact_match"] = test.apply(
-        lambda r: best_reference_score(r["predicted_answer"], r["answers"], exact_match) if r["is_answerable"] else 0.0,
-        axis=1,
-    )
-    test["token_f1"] = test.apply(
-        lambda r: best_reference_score(r["predicted_answer"], r["answers"], token_f1) if r["is_answerable"] else 0.0,
-        axis=1,
-    )
 
     ans_mask = y_test_bool
     sys_ans_mask = y_sys_bool
@@ -587,68 +789,158 @@ def step5_evaluate_test(data, classifier, clf_threshold, bm25_threshold):
     raw_sys_em = float(test.loc[sys_ans_mask, "exact_match"].mean()) if sys_ans_mask.any() else 0.0
     raw_sys_f1 = float(test.loc[sys_ans_mask, "token_f1"].mean()) if sys_ans_mask.any() else 0.0
 
-    comparison_rows = []
-    sys_comparison_rows = []
-    quality_rows = []
-
-    for strat_name, dec in strategies.items():
-        ds_metrics = _compute_binary_gating_metrics(y_test_bool, dec)
-        sys_metrics = _compute_binary_gating_metrics(y_sys_bool, dec)
-
-        overall_em_list = []
-        overall_f1_list = []
-        for is_ans, accepted, em_val, f1_val in zip(y_test_bool, dec, test["exact_match"], test["token_f1"]):
-            if not is_ans:
-                overall_em_list.append(1.0 if not accepted else 0.0)
-                overall_f1_list.append(1.0 if not accepted else 0.0)
-            else:
-                overall_em_list.append(em_val if accepted else 0.0)
-                overall_f1_list.append(f1_val if accepted else 0.0)
-
-        overall_em = float(np.mean(overall_em_list))
-        overall_token_f1 = float(np.mean(overall_f1_list))
-
-        if dec.sum() > 0:
-            accepted_em = float(test.loc[dec & ans_mask, "exact_match"].sum() / dec.sum())
-            accepted_token_f1 = float(test.loc[dec & ans_mask, "token_f1"].sum() / dec.sum())
-        else:
-            accepted_em = 0.0
-            accepted_token_f1 = 0.0
+    comparison_rows, sys_comparison_rows, quality_rows, ci_rows = [], [], [], []
+    for strat_name, (dec, score_vec) in strategies.items():
+        ds_m = _compute_binary_gating_metrics(y_test_bool, dec)
+        sys_m = _compute_binary_gating_metrics(y_sys_bool, dec)
+        acc_em, acc_f1, ov_em, ov_f1 = _end_to_end_correctness(y_test_bool, dec, em_arr, f1_arr)
+        auroc = float(roc_auc_score(y_test_bool, score_vec)) if len(np.unique(score_vec)) > 1 else 0.5
+        auprc = float(average_precision_score(y_test_bool, score_vec)) if len(np.unique(score_vec)) > 1 else 0.5
 
         comparison_rows.append({
             "strategy": strat_name,
-            **ds_metrics,
-            "exact_match": overall_em,
-            "token_f1": overall_token_f1,
+            **ds_m,
+            "auroc": auroc,
+            "auprc": auprc,
+            "accepted_exact_match": acc_em,
+            "accepted_token_f1": acc_f1,
+            "exact_match": ov_em,
+            "token_f1": ov_f1,
         })
-
-        sys_comparison_rows.append({
-            "strategy": strat_name,
-            **sys_metrics,
-            "exact_match": overall_em,
-            "token_f1": overall_token_f1,
-        })
-
+        sys_comparison_rows.append({"strategy": strat_name, **sys_m, "exact_match": ov_em, "token_f1": ov_f1})
         quality_rows.append({
             "strategy": strat_name,
-            "coverage": ds_metrics["coverage"],
-            "accepted_exact_match": accepted_em,
-            "accepted_token_f1": accepted_token_f1,
-            "overall_exact_match": overall_em,
-            "overall_token_f1": overall_token_f1,
+            "coverage": ds_m["coverage"],
+            "accepted_exact_match": acc_em,
+            "accepted_token_f1": acc_f1,
+            "overall_exact_match": ov_em,
+            "overall_token_f1": ov_f1,
             "raw_answerable_em": raw_ans_em,
             "raw_answerable_token_f1": raw_ans_f1,
             "raw_retrieved_answerable_em": raw_sys_em,
             "raw_retrieved_answerable_token_f1": raw_sys_f1,
         })
 
+        cis = _bootstrap_ci(y_test_bool, dec, score_vec, em_arr, f1_arr)
+        point_vals = {
+            "precision": ds_m["precision"],
+            "recall": ds_m["recall"],
+            "f1": ds_m["f1"],
+            "accuracy": ds_m["accuracy"],
+            "coverage": ds_m["coverage"],
+            "false_answer_rate": ds_m["false_answer_rate"],
+            "false_abstention_rate": ds_m["false_abstention_rate"],
+            "accepted_exact_match": acc_em,
+            "overall_exact_match": ov_em,
+            "overall_token_f1": ov_f1,
+            "auroc": auroc,
+        }
+        for metric_k, pt in point_vals.items():
+            lo, hi = cis[metric_k]
+            ci_rows.append({
+                "strategy": strat_name,
+                "metric": metric_k,
+                "estimate": float(pt),
+                "ci95_low": lo,
+                "ci95_high": hi,
+            })
+
     comp_df = pd.DataFrame(comparison_rows)
     sys_comp_df = pd.DataFrame(sys_comparison_rows)
     qual_df = pd.DataFrame(quality_rows)
+    ci_df = pd.DataFrame(ci_rows)
 
     comp_df.to_csv(RESULTS_DIR / "strategy_comparison.csv", index=False)
     sys_comp_df.to_csv(RESULTS_DIR / "system_answerability_comparison.csv", index=False)
     qual_df.to_csv(RESULTS_DIR / "answer_quality_by_strategy.csv", index=False)
+    ci_df.to_csv(RESULTS_DIR / "bootstrap_confidence_intervals.csv", index=False)
+
+    # 2. Full Phase 4 Model Comparison + Risk-Coverage Curves on Held-Out Test
+    phase4_rows = []
+    rc_rows = []
+
+    model_scores_for_rc = {"BM25 Score": bm25_scores}
+    for m_name, clf in trained_models.items():
+        probs = clf.predict_proba(X_test)[:, 1]
+        tau = selected_thresholds[m_name]
+        dec = (probs >= tau) & has_nonempty
+        ds_m = _compute_binary_gating_metrics(y_test_bool, dec)
+        acc_em, acc_f1, ov_em, ov_f1 = _end_to_end_correctness(y_test_bool, dec, em_arr, f1_arr)
+        auroc = float(roc_auc_score(y_test_bool, probs))
+        auprc = float(average_precision_score(y_test_bool, probs))
+
+        # Compute Risk-Coverage curve & AURC (gating risk = 1 - precision, qa_risk = 1 - accepted_em)
+        cov_pts, gating_risk_pts, qa_risk_pts = [], [], []
+        for t in np.unique(np.quantile(probs, np.linspace(0.0, 0.99, 100))):
+            d = (probs >= t) & has_nonempty
+            c_val = float(d.mean())
+            if c_val <= 0.0:
+                continue
+            prec_val = float(y_test_bool[d].mean())
+            a_em, _, _, _ = _end_to_end_correctness(y_test_bool, d, em_arr, f1_arr)
+            g_risk = 1.0 - prec_val
+            q_risk = 1.0 - a_em
+            far_val = float(d[~y_test_bool].mean())
+            cov_pts.append(c_val)
+            gating_risk_pts.append(g_risk)
+            qa_risk_pts.append(q_risk)
+            rc_rows.append({
+                "model": m_name,
+                "threshold": float(t),
+                "coverage": c_val,
+                "precision": prec_val,
+                "gating_risk": g_risk,
+                "accepted_exact_match": a_em,
+                "qa_risk": q_risk,
+                "false_answer_rate": far_val,
+            })
+
+        # Sort ascending by coverage for trapezoidal AURC
+        order_rc = np.argsort(cov_pts)
+        cov_sorted = np.asarray(cov_pts)[order_rc]
+        gr_sorted = np.asarray(gating_risk_pts)[order_rc]
+        qr_sorted = np.asarray(qa_risk_pts)[order_rc]
+        aurc_gating = float(np.trapezoid(gr_sorted, cov_sorted)) if len(cov_sorted) >= 2 else np.nan
+        aurc_qa = float(np.trapezoid(qr_sorted, cov_sorted)) if len(cov_sorted) >= 2 else np.nan
+
+        phase4_rows.append({
+            "model": m_name,
+            "is_selected": (m_name == best_model_name),
+            "val_selected_tau": tau,
+            "test_auroc": auroc,
+            "test_auprc": auprc,
+            "test_aurc_gating": aurc_gating,
+            "test_aurc_qa": aurc_qa,
+            **ds_m,
+            "accepted_exact_match": acc_em,
+            "accepted_token_f1": acc_f1,
+            "overall_exact_match": ov_em,
+            "overall_token_f1": ov_f1,
+        })
+
+    # Also store BM25 risk-coverage curve
+    for bt in np.unique(np.quantile(bm25_scores, np.linspace(0.0, 0.99, 100))):
+        d = (bm25_scores >= bt) & has_nonempty
+        c_val = float(d.mean())
+        if c_val <= 0.0:
+            continue
+        prec_val = float(y_test_bool[d].mean())
+        a_em, _, _, _ = _end_to_end_correctness(y_test_bool, d, em_arr, f1_arr)
+        rc_rows.append({
+            "model": "BM25 Score",
+            "threshold": float(bt),
+            "coverage": c_val,
+            "precision": prec_val,
+            "gating_risk": 1.0 - prec_val,
+            "accepted_exact_match": a_em,
+            "qa_risk": 1.0 - a_em,
+            "false_answer_rate": float(d[~y_test_bool].mean()),
+        })
+
+    phase4_df = pd.DataFrame(phase4_rows)
+    rc_df = pd.DataFrame(rc_rows)
+    phase4_df.to_csv(RESULTS_DIR / "phase4_model_test_comparison.csv", index=False)
+    rc_df.to_csv(RESULTS_DIR / "risk_coverage_curves.csv", index=False)
 
     print(f"\nTEST RETRIEVAL (N={len(test)}, answerable={ans_mask.sum()}, system_answerable={sys_ans_mask.sum()}):")
     print(f"  Recall@1 = {r_at_1:.4f} | Recall@5 = {r_at_5:.4f}")
@@ -656,15 +948,17 @@ def step5_evaluate_test(data, classifier, clf_threshold, bm25_threshold):
     print(f"  Raw Reader when Gold Retrieved (@5): EM = {raw_sys_em:.4f} | Token F1 = {raw_sys_f1:.4f}")
 
     print("\n" + "=" * 70)
-    print(f"DATASET-LEVEL ANSWERABILITY & END-TO-END CORRECTNESS (Test N = {len(test)}):")
+    print(f"STRATEGY COMPARISON ON TEST (Selected: {best_model_name}, tau={clf_threshold:.3f}):")
     print("=" * 70)
-    print(comp_df[["strategy", "precision", "recall", "f1", "accuracy", "coverage", "false_answer_rate", "false_abstention_rate", "exact_match", "token_f1"]].to_string(index=False))
+    print(comp_df[["strategy", "precision", "recall", "f1", "accuracy", "coverage", "false_answer_rate", "false_abstention_rate", "auroc", "accepted_exact_match", "exact_match", "token_f1"]].to_string(index=False))
 
     print("\n" + "=" * 70)
-    print(f"SYSTEM-LEVEL ANSWERABILITY (is_answerable & gold_retrieved_in_top5, Pos={sys_ans_mask.sum()}):")
+    print("PHASE 4 MODEL COMPARISON ON TEST (All tuned ONLY on Validation for FAR <= 0.15):")
     print("=" * 70)
-    print(sys_comp_df[["strategy", "precision", "recall", "f1", "accuracy", "coverage", "false_answer_rate", "false_abstention_rate"]].to_string(index=False))
-    print("=" * 70)
+    print(phase4_df[["model", "val_selected_tau", "test_auroc", "test_auprc", "test_aurc_gating", "coverage", "precision", "recall", "f1", "false_answer_rate", "accepted_exact_match", "overall_exact_match"]].to_string(index=False))
+
+    print("\nBOOTSTRAP 95% CI SUMMARY (Answerability Classifier, B=2,000):")
+    print(ci_df[ci_df["strategy"] == "Answerability classifier"][["metric", "estimate", "ci95_low", "ci95_high"]].to_string(index=False))
 
     test["classifier_answer"] = clf_decisions
     test["bm25_threshold_answer"] = bm25_decisions
@@ -682,7 +976,7 @@ def step5_evaluate_test(data, classifier, clf_threshold, bm25_threshold):
     test["classifier_outcome"] = test.apply(assign_outcome, axis=1)
     test.to_csv(RESULTS_DIR / "test_evaluation_rows.csv", index=False)
     test.to_csv(RESULTS_DIR / "manual_error_review.csv", index=False)
-    print("✓ Saved all Phase 3 evaluation CSVs.")
+    print("✓ Saved all Phase 4 evaluation CSVs (including risk-coverage curves & bootstrap 95% CIs).")
 
     return comp_df, qual_df
 
@@ -709,8 +1003,8 @@ if __name__ == "__main__":
     splits, dev_corpus = step1_split_dataset(use_all_dev=args.all_dev)
     step2_bm25_retrieval(splits, dev_corpus, top_k=5)
     step3_qa_inference(splits, dev_corpus, top_k=5)
-    data, clf, clf_th, bm25_th = step4_feature_assembly_and_training(splits)
-    step5_evaluate_test(data, clf, clf_th, bm25_th)
+    data, models, thresh_map, best_name, clf_th, bm25_th = step4_feature_assembly_and_training(splits, dev_corpus)
+    step5_evaluate_test(data, models, thresh_map, best_name, clf_th, bm25_th)
     if not args.skip_figures:
         print("\nGenerating figures...")
         subprocess.run([sys.executable, str(ROOT / "generate_figures.py")], check=True)

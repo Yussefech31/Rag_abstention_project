@@ -19,8 +19,8 @@ from src.pipeline import (
 class TestFeatureEngineering(unittest.TestCase):
 
     def test_feature_list_exact_count(self):
-        """Verify that exactly 11 inference-available features are defined."""
-        self.assertEqual(len(FEATURES), 11)
+        """Verify that exactly 14 inference-available features are defined."""
+        self.assertEqual(len(FEATURES), 14)
 
     def test_source_passage_retrieved_excluded(self):
         """
@@ -30,7 +30,7 @@ class TestFeatureEngineering(unittest.TestCase):
         self.assertNotIn("source_passage_retrieved", FEATURES)
 
     def test_expected_feature_names(self):
-        """Verify the exact required 11 feature names."""
+        """Verify the exact required 14 feature names."""
         expected = [
             "top_bm25_score",
             "second_bm25_score",
@@ -43,6 +43,9 @@ class TestFeatureEngineering(unittest.TestCase):
             "answer_nonempty",
             "question_length",
             "question_token_count",
+            "span_score_margin",
+            "passage_answer_agreement",
+            "question_passage_overlap",
         ]
         self.assertEqual(FEATURES, expected)
 

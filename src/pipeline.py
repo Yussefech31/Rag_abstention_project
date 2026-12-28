@@ -31,8 +31,8 @@ DEFAULT_MODEL_PATH = PROJECT_ROOT / "models" / "answerability_logreg.joblib"
 DEFAULT_TEST_SPLIT = PROJECT_ROOT / "data" / "splits" / "test.csv"
 DEFAULT_PASSAGES_CLEAN = PROJECT_ROOT / "data" / "processed" / "passages_clean.csv"
 
-# ── Feature Specification (strictly aligned with 11 inference-available features) ──
-FEATURES = [
+# ── Feature Specification (strictly aligned with 14 inference-available features) ──
+BASE_FEATURES = [
     "top_bm25_score",
     "second_bm25_score",
     "bm25_score_gap",
@@ -46,9 +46,24 @@ FEATURES = [
     "question_token_count",
 ]
 
-# ── Tokenization Helpers ───────────────────────────────────────────────────────
+FEATURES = BASE_FEATURES + [
+    "span_score_margin",
+    "passage_answer_agreement",
+    "question_passage_overlap",
+]
+
+# ── Tokenization & Normalization Helpers ──────────────────────────────────────
 TOKEN_PATTERN = re.compile(r"[A-Za-z0-9]+(?:'[A-Za-z0-9]+)?")
 TOKEN_SET_RE = re.compile(r"[A-Za-z0-9]+")
+_ARTICLES = {"a", "an", "the"}
+_PUNCT = re.compile(r"[^\w\s]")
+
+
+def normalize_answer(s: str) -> str:
+    """Standard SQuAD answer normalization for agreement & EM comparisons."""
+    s = str(s or "").lower()
+    s = _PUNCT.sub(" ", s)
+    return " ".join(t for t in s.split() if t not in _ARTICLES)
 
 
 def tokenize(text: str) -> List[str]:
@@ -59,6 +74,55 @@ def tokenize(text: str) -> List[str]:
 def token_set(text: str) -> set:
     """Extract set of unique alphanumeric lowercase tokens."""
     return set(TOKEN_SET_RE.findall(str(text).lower()))
+
+
+def compute_candidate_aggregate_features(
+    question: str,
+    best_answer: str,
+    candidate_preds: Optional[List[Dict[str, Any]]] = None,
+    selected_context: str = "",
+) -> Dict[str, float]:
+    """
+    Compute cross-passage and query-context interaction features identically at train and inference:
+    - span_score_margin: gap between highest and second-highest non-empty candidate qa_score
+    - passage_answer_agreement: fraction of candidate passages agreeing on normalized best_answer
+    - question_passage_overlap: recall of unique question tokens inside selected passage context
+    """
+    cands = candidate_preds or []
+    non_empty_scores = sorted(
+        [float(c.get("qa_score", c.get("score", 0.0)) or 0.0) for c in cands if str(c.get("answer", "") or "").strip()],
+        reverse=True,
+    )
+    if len(non_empty_scores) >= 2:
+        span_score_margin = non_empty_scores[0] - non_empty_scores[1]
+    elif len(non_empty_scores) == 1:
+        span_score_margin = non_empty_scores[0]
+    else:
+        span_score_margin = 0.0
+
+    best_norm = normalize_answer(best_answer) if str(best_answer or "").strip() else ""
+    if best_norm and cands:
+        agree_cnt = sum(
+            1
+            for c in cands
+            if str(c.get("answer", "") or "").strip() and normalize_answer(c.get("answer", "")) == best_norm
+        )
+        passage_answer_agreement = float(agree_cnt / len(cands))
+    else:
+        passage_answer_agreement = 0.0
+
+    q_tok = token_set(question)
+    if q_tok and str(selected_context or "").strip():
+        p_tok = token_set(selected_context)
+        question_passage_overlap = float(len(q_tok & p_tok) / len(q_tok))
+    else:
+        question_passage_overlap = 0.0
+
+    return {
+        "span_score_margin": float(span_score_margin),
+        "passage_answer_agreement": float(passage_answer_agreement),
+        "question_passage_overlap": float(question_passage_overlap),
+    }
 
 
 def compute_qa_no_answer_probability(
@@ -327,6 +391,7 @@ class QAReader:
         self.batch_size = batch_size
         self._tokenizer = None
         self._model = None
+        self.last_candidates: List[Dict[str, Any]] = []
 
     def _load_pipeline(self):
         if self._model is None or self._tokenizer is None:
@@ -468,6 +533,7 @@ class QAReader:
             cand["_passage"] = p
             candidates.append(cand)
 
+        self.last_candidates = [{k: v for k, v in c.items() if k != "_passage"} for c in candidates]
         best_res = select_best_candidate(candidates)
         best_p = best_res.pop("_passage", None)
         return best_res, best_p
@@ -523,9 +589,11 @@ class RAGAbstentionPipeline:
         retrieved_passages: List[Passage],
         qa_pred: Dict[str, Any],
         gold_passage_id: Optional[str] = None,
+        candidate_preds: Optional[List[Dict[str, Any]]] = None,
+        best_passage: Optional[Passage] = None,
     ) -> Tuple[pd.DataFrame, Dict[str, float]]:
         """
-        Extract the 11 inference-available features required by the Answerability Classifier.
+        Extract the 14 inference-available features required by the Answerability Classifier.
         (source_passage_retrieved is excluded from the predictive feature set).
         """
         # Retrieval features
@@ -553,6 +621,20 @@ class RAGAbstentionPipeline:
         question_token_count = float(len(token_set(q_text)))
         answer_nonempty = 1.0 if len(pred_ans) > 0 else 0.0
 
+        if candidate_preds is None:
+            candidate_preds = [qa_pred] if retrieved_passages else []
+        selected_ctx = (
+            best_passage.context
+            if best_passage is not None
+            else (retrieved_passages[0].context if retrieved_passages else "")
+        )
+        agg = compute_candidate_aggregate_features(
+            question=q_text,
+            best_answer=pred_ans,
+            candidate_preds=candidate_preds,
+            selected_context=selected_ctx,
+        )
+
         feat_dict = {
             "top_bm25_score": top_bm25_score,
             "second_bm25_score": second_bm25_score,
@@ -565,6 +647,9 @@ class RAGAbstentionPipeline:
             "answer_nonempty": answer_nonempty,
             "question_length": question_length,
             "question_token_count": question_token_count,
+            "span_score_margin": agg["span_score_margin"],
+            "passage_answer_agreement": agg["passage_answer_agreement"],
+            "question_passage_overlap": agg["question_passage_overlap"],
         }
 
         # Build single-row DataFrame with strict column order
@@ -604,6 +689,8 @@ class RAGAbstentionPipeline:
             retrieved_passages=passages,
             qa_pred=qa_pred,
             gold_passage_id=gold_passage_id,
+            candidate_preds=getattr(self.reader, "last_candidates", None),
+            best_passage=best_p,
         )
 
         # Step 4: Decision Strategy
